@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 64" width="220" height="64" role="img" aria-label="SoCo - Create Your Own Identity">
+  <rect x="0" y="6" width="8" height="52" rx="4" fill="#8CC63F"/>
+  <rect x="11" y="16" width="5" height="32" rx="2.5" fill="#E6007E"/>
+  <rect x="19" y="24" width="4" height="16" rx="2" fill="#FFF200"/>
+  <text x="32" y="38" font-family="Inter, Arial, Helvetica, sans-serif" font-size="32" font-weight="800" letter-spacing="-0.5" fill="#111111">So<tspan fill="#8CC63F">Co</tspan></text>
+  <text x="33" y="54" font-family="Inter, Arial, Helvetica, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.4" fill="#555555">CREATE YOUR OWN IDENTITY</text>
+</svg>

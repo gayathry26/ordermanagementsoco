@@ -1,0 +1,14 @@
+{
+  "name": "soco-school-order-portal",
+  "version": "1.0.0",
+  "description": "SoCo - School Order & Uniform Management Portal (Core Node.js HTTP + MySQL2 + Vanilla JS)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "db:init": "node database/init.js",
+    "db:demo": "node database/init.js --demo"
+  },
+  "dependencies": {
+    "mysql2": "^3.11.0"
+  }
+}
