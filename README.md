@@ -4,6 +4,10 @@ A complete full-stack School Order & Uniform Management Portal built strictly wi
 
 ---
 
+## Google Cloud Run
+
+See the [Cloud Run and Cloud SQL deployment guide](docs/cloud-run-deployment.md) for the container, database migration, admin bootstrap, and private attachment setup.
+
 ## Tech Stack (Zero Frameworks / Zero ORMs)
 
 - **Frontend:** HTML5, CSS3, Vanilla JavaScript (ES6)

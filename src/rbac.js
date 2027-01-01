@@ -2,7 +2,7 @@
 
 const config = require('./config');
 const db = require('./db');
-const { getSession, destroySession } = require('./security');
+const { getSession, destroySession } = require('./sessions');
 const { parseCookies, sendError } = require('./httpUtils');
 
 const PERMISSION_KEYS = [
@@ -39,10 +39,10 @@ function allPermissions() {
  * Authenticate request via HttpOnly session cookie.
  * For state-changing requests (POST/PUT/DELETE), also verifies CSRF header.
  */
-function authenticateRequest(req, res, requireCsrf = true) {
+async function authenticateRequest(req, res, requireCsrf = true) {
   const cookies = parseCookies(req);
   const sid = cookies[config.sessionCookieName];
-  const session = getSession(sid);
+  const session = await getSession(sid);
 
   if (!session) {
     sendError(res, 401, 'Authentication required. Please sign in.');
@@ -75,7 +75,7 @@ function requireRoles(session, res, allowedRoles) {
 async function ensureUserActive(session, res) {
   const row = await db.queryOne('SELECT is_active FROM users WHERE id = ? LIMIT 1', [session.user.id]);
   if (!row || Number(row.is_active) !== 1) {
-    destroySession(session.sid);
+    await destroySession(session.sid);
     sendError(res, 403, 'Your account has been deactivated by SoCo Admin.');
     return false;
   }
@@ -90,6 +90,14 @@ async function ensureUserActive(session, res) {
  */
 async function getAccessibleSchoolIds(user) {
   if (user.role === 'admin') return null;
+  if (user.role === 'coordinator') {
+    const assignment = await db.queryOne(
+      `SELECT u.school_id FROM users u JOIN schools s ON s.id = u.school_id AND s.is_active = 1
+       JOIN roles r ON r.id = u.role_id AND r.slug = 'coordinator' WHERE u.id = ? AND u.is_active = 1`,
+      [user.id]
+    );
+    return assignment ? [Number(assignment.school_id)] : [];
+  }
   if (user.role === 'principal') {
     return user.school_id ? [Number(user.school_id)] : [];
   }

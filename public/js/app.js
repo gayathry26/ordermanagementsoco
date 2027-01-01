@@ -66,7 +66,21 @@ window.SoCoApp = (() => {
     setTimeout(() => el.remove(), 5000);
   }
 
+  const schoolWorkflowNav = [
+    { key: 'roster', label: 'Roster & Admissions', icon: 'users' },
+    { key: 'top-ups', label: 'Top-up Orders', icon: 'box' },
+  ];
+
   function getNavForRole(role) {
+    if (role === 'coordinator') {
+      return [
+        { key: 'dashboard', label: 'Dashboard', icon: 'grid' },
+        ...schoolWorkflowNav,
+        { key: 'measurements', label: 'Measurements', icon: 'ruler' },
+        { key: 'deliveries', label: 'Deliveries', icon: 'truck' },
+        { key: 'issues', label: 'Alterations', icon: 'alert' },
+      ];
+    }
     if (role === 'admin') {
       return [
         { key: 'dashboard', label: 'Dashboard', icon: 'grid' },
@@ -75,6 +89,7 @@ window.SoCoApp = (() => {
         { key: 'kams', label: 'KAM Management', icon: 'users' },
         { key: 'products', label: 'Products', icon: 'box' },
         { key: 'orders', label: 'Orders', icon: 'list' },
+        ...schoolWorkflowNav,
         { key: 'measurements', label: 'Measurements', icon: 'ruler' },
         { key: 'deliveries', label: 'Deliveries', icon: 'truck' },
         { key: 'issues', label: 'Issues', icon: 'alert' },
@@ -85,12 +100,14 @@ window.SoCoApp = (() => {
       return [
         { key: 'dashboard', label: 'Dashboard', icon: 'grid' },
         { key: 'orders', label: 'Orders', icon: 'list' },
+        ...schoolWorkflowNav,
         { key: 'issues', label: 'Issues', icon: 'alert' },
       ];
     }
     return [
       { key: 'dashboard', label: 'Dashboard', icon: 'grid' },
       { key: 'orders', label: 'School Orders', icon: 'list' },
+      ...schoolWorkflowNav,
       { key: 'measurements', label: 'Measurements', icon: 'ruler' },
       { key: 'deliveries', label: 'Deliveries', icon: 'truck' },
       { key: 'issues', label: 'Issues', icon: 'alert' },
@@ -128,6 +145,15 @@ window.SoCoApp = (() => {
 
     try {
       const V = window.SoCoViews;
+
+      if (routePath === 'roster' || routePath === 'top-ups') {
+        const workflows = window.SoCoSchoolWorkflows;
+        renderSidebar(routePath);
+        setHeading(routePath === 'roster' ? 'Roster & Admissions' : 'Top-up Orders');
+        if (routePath === 'roster') await workflows.renderRoster(root, currentUser, params);
+        else await workflows.renderTopUps(root, params);
+        return;
+      }
 
       // Strict KAM portal: ONLY Dashboard, Orders (School -> Classes -> Sections -> Students -> Student Profile), and Issues
       if (currentUser.role === 'kam') {
@@ -204,7 +230,7 @@ window.SoCoApp = (() => {
         renderSidebar('issues');
         setHeading('Post-Delivery Issue Management');
         await V.renderIssues(root, currentUser, params);
-      } else if (routePath === 'reports') {
+      } else if (routePath === 'reports' && ['admin', 'principal'].includes(currentUser.role)) {
         renderSidebar('reports');
         setHeading('Downloadable Reports');
         await V.renderReports(root, currentUser);

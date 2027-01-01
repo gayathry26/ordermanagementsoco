@@ -1,12 +1,14 @@
 'use strict';
 
 const db = require('../db');
-const { authenticateRequest, requireRoles, canAccessSchool, schoolScopeSql } = require('../rbac');
+const { revokeUserSessions } = require('../sessions');
+const { admissionDate, saveAdmission } = require('../admissions');
+const { authenticateRequest, requireRoles, canAccessSchool, schoolScopeSql, ensureUserActive, hasKamPermission } = require('../rbac');
 const { hashPassword, generateCode } = require('../security');
-const { readJsonBody, sendJson, sendError, isValidEmail, logActivity } = require('../httpUtils');
+const { readJsonBody, sendJson, sendError, isValidEmail, todayDate, logActivity } = require('../httpUtils');
 
 async function listSchools(req, res, urlObj) {
-  const session = authenticateRequest(req, res, false);
+  const session = await authenticateRequest(req, res, false);
   if (!session || !requireRoles(session, res, ['admin'])) return;
 
   const scope = await schoolScopeSql(session.user, 's.id');
@@ -26,7 +28,7 @@ async function listSchools(req, res, urlObj) {
              FROM kam_school_assignments ksa
              INNER JOIN users u ON u.id = ksa.kam_user_id
              WHERE ksa.school_id = s.id AND ksa.is_active = 1) AS assigned_kams,
-            (SELECT COUNT(*) FROM students st WHERE st.school_id = s.id) AS total_students,
+            (SELECT COUNT(*) FROM students st LEFT JOIN student_withdrawals sw ON sw.student_id = st.id WHERE st.school_id = s.id AND sw.student_id IS NULL) AS total_students,
             (SELECT COUNT(*) FROM school_orders so WHERE so.school_id = s.id AND so.is_archived = 0) AS total_orders,
             (SELECT COUNT(*) FROM deliveries d
              INNER JOIN order_items oi ON oi.id = d.order_item_id
@@ -46,7 +48,7 @@ async function listSchools(req, res, urlObj) {
 }
 
 async function getSchoolDetail(req, res, schoolId) {
-  const session = authenticateRequest(req, res, false);
+  const session = await authenticateRequest(req, res, false);
   if (!session || !requireRoles(session, res, ['admin'])) return;
 
   const school = await db.queryOne('SELECT * FROM schools WHERE id = ? LIMIT 1', [schoolId]);
@@ -72,8 +74,10 @@ async function getSchoolDetail(req, res, schoolId) {
       [schoolId]
     ),
     db.query(
-      `SELECT st.*, c.class_name, sec.section_name, ay.year_label
+      `SELECT st.*, ad.admission_date, sw.exit_date, sw.reason AS exit_reason, sw.tc_number, c.class_name, sec.section_name, ay.year_label
        FROM students st
+       LEFT JOIN student_withdrawals sw ON sw.student_id = st.id
+       LEFT JOIN student_admissions ad ON ad.student_id = st.id
        INNER JOIN classes c ON c.id = st.class_id
        INNER JOIN sections sec ON sec.id = st.section_id
        INNER JOIN academic_years ay ON ay.id = st.academic_year_id
@@ -97,7 +101,7 @@ async function getSchoolDetail(req, res, schoolId) {
 }
 
 async function createSchool(req, res) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['admin'])) return;
 
   const b = await readJsonBody(req);
@@ -181,7 +185,7 @@ async function createSchool(req, res) {
 }
 
 async function updateSchool(req, res, schoolId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['admin'])) return;
 
   const b = await readJsonBody(req);
@@ -222,7 +226,7 @@ async function updateSchool(req, res, schoolId) {
 }
 
 async function resetPrincipalPassword(req, res, schoolId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['admin'])) return;
 
   const b = await readJsonBody(req);
@@ -239,13 +243,14 @@ async function resetPrincipalPassword(req, res, schoolId) {
   if (!principal) return sendError(res, 404, 'Principal account not found for this school.');
 
   await db.query('UPDATE users SET password_hash = ? WHERE id = ?', [hashPassword(newPassword), principal.id]);
+  await revokeUserSessions(principal.id);
   await logActivity(req, session.user, 'RESET_PRINCIPAL_PASSWORD', 'user', principal.id, `Reset password for ${principal.username}`, schoolId);
 
   sendJson(res, 200, { ok: true, username: principal.username, password: newPassword });
 }
 
 async function addClassAndSections(req, res, schoolId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['admin'])) return;
 
   const b = await readJsonBody(req);
@@ -274,7 +279,7 @@ async function addClassAndSections(req, res, schoolId) {
 }
 
 async function addStudent(req, res, schoolId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['admin'])) return;
 
   const b = await readJsonBody(req);
@@ -282,6 +287,7 @@ async function addStudent(req, res, schoolId) {
   const admissionNo = String(b.admission_no || '').trim();
   const sectionId = Number(b.section_id || 0);
   const academicYearId = Number(b.academic_year_id || 0);
+  const admittedOn = admissionDate(b.admission_date);
   const parentPhone = String(b.parent_phone || '').trim();
 
   if (!studentName || !admissionNo || sectionId <= 0 || academicYearId <= 0) {
@@ -297,11 +303,15 @@ async function addStudent(req, res, schoolId) {
   if (!sec) return sendError(res, 400, 'Selected class/section does not belong to this school.');
 
   try {
-    const result = await db.query(
+    const result = await db.withTransaction(async (conn) => {
+      const [created] = await conn.execute(
       `INSERT INTO students (school_id, academic_year_id, class_id, section_id, admission_no, student_name, parent_phone)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [schoolId, academicYearId, sec.class_id, sec.id, admissionNo, studentName, parentPhone || null]
-    );
+      );
+      await saveAdmission(conn, created.insertId, sec.class_id, admittedOn, session.user.id);
+      return created;
+    });
     await logActivity(req, session.user, 'ADD_STUDENT', 'student', result.insertId, `Added student ${studentName} (${admissionNo})`, schoolId);
     sendJson(res, 201, { ok: true, student_id: result.insertId });
   } catch (err) {
@@ -312,7 +322,51 @@ async function addStudent(req, res, schoolId) {
   }
 }
 
+async function recordWithdrawal(req, res, schoolId, studentId) {
+  const session = await authenticateRequest(req, res, true);
+  if (!session || !requireRoles(session, res, ['admin', 'kam'])) return;
+  if (!(await ensureUserActive(session, res))) return;
+  if (!(await hasKamPermission(session.user, schoolId, 'can_edit_students'))) {
+    return sendError(res, 403, 'Student edit permission is required for this school.');
+  }
+
+  const { exit_date: exitDate, reason, tc_number: certificate } = await readJsonBody(req);
+  const tcNumber = typeof certificate === 'string' ? certificate.trim() : '';
+  const parsedDate = typeof exitDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(exitDate)
+    ? new Date(exitDate + 'T00:00:00Z') : new Date(NaN);
+  const today = todayDate();
+  if (!Number.isFinite(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== exitDate ||
+      exitDate < '1000-01-01' || exitDate > today ||
+      !['Left School', 'TC Issued'].includes(reason) || tcNumber.length > 60 ||
+      (tcNumber && reason !== 'TC Issued')) {
+    return sendError(res, 400, 'Enter a valid leaving date, reason and optional TC number.');
+  }
+
+  const { withdrawal, created, invalidDate } = await db.withTransaction(async (conn) => {
+    const [[student]] = await conn.execute('SELECT id FROM students WHERE id = ? AND school_id = ? FOR UPDATE', [studentId, schoolId]);
+    if (!student) return { withdrawal: null };
+    const [[admission]] = await conn.execute('SELECT admission_date FROM student_admissions WHERE student_id = ?', [studentId]);
+    if (admission && exitDate < admission.admission_date) return { invalidDate: true };
+    const [[existing]] = await conn.execute('SELECT exit_date, reason, tc_number FROM student_withdrawals WHERE student_id = ?', [studentId]);
+    if (existing) return { withdrawal: existing, created: false };
+
+    await conn.execute(
+      'INSERT INTO student_withdrawals (student_id, exit_date, reason, tc_number, recorded_by) VALUES (?, ?, ?, ?, ?)',
+      [studentId, exitDate, reason, tcNumber || null, session.user.id]
+    );
+    return { withdrawal: { exit_date: exitDate, reason, tc_number: tcNumber || null }, created: true };
+  });
+  if (invalidDate) return sendError(res, 409, 'Leaving date cannot be earlier than the actual admission date.');
+  if (!withdrawal) return sendError(res, 404, 'Student not found in this school.');
+  if (withdrawal.exit_date !== exitDate || withdrawal.reason !== reason || (withdrawal.tc_number || '') !== tcNumber) {
+    return sendError(res, 409, 'A different withdrawal is already recorded for this student.');
+  }
+  if (created) await logActivity(req, session.user, 'STUDENT_WITHDRAWAL', 'student', studentId, reason + ' on ' + exitDate, schoolId);
+  sendJson(res, 200, { ok: true, withdrawal });
+}
+
 module.exports = {
+  recordWithdrawal,
   listSchools,
   getSchoolDetail,
   createSchool,

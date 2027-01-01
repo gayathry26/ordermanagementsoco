@@ -6,8 +6,95 @@ window.SoCoViews = (() => {
 
   const MEAS_STATUSES = ['Pending', 'Completed'];
   const DELIV_STATUSES = ['Pending', 'Processing', 'Ready for Dispatch', 'Dispatched', 'Delivered'];
-  const ISSUE_CATS = ['Loose Fitting', 'Tight Fitting', 'Stitching Issue', 'Fabric Issue', 'Other'];
+  const ISSUE_CATS = ['Loose Fitting', 'Tight Fitting', 'Stitching Issue', 'Fabric Issue', 'Other', 'Fitting Issue'];
   const ISSUE_STATUSES = ['Open', 'Under Review', 'In Progress', 'Resolved', 'Closed'];
+
+  function studentEnrollment(student) {
+    const { esc, fmtDate } = app();
+    if (!student.exit_date) return '<span class="badge badge-green">Active</span>';
+    return `<span class="badge badge-neutral">${esc(student.exit_reason)}</span>
+      <div class="small text-muted">Left ${fmtDate(student.exit_date)}${student.tc_number ? ' · TC ' + esc(student.tc_number) : ''}</div>`;
+  }
+
+  function bindWithdrawal(root, schoolId, refresh) {
+    const buttons = root.querySelectorAll('[data-withdraw-student]');
+    if (!buttons.length) return;
+    const { toast, todayIso } = app();
+    root.insertAdjacentHTML('beforeend', `<dialog class="card withdrawal-dialog" aria-labelledby="withdrawalTitle">
+      <form class="card-body">
+        <h2 id="withdrawalTitle" class="card-title">Record student withdrawal</h2>
+        <p class="small text-muted js-withdrawal-student"></p>
+        <div class="form-grid">
+          <div class="form-group"><label for="withdrawalDate">Leaving date</label>
+            <input id="withdrawalDate" type="date" name="exit_date" max="${todayIso()}" required>
+          </div>
+          <div class="form-group"><label for="withdrawalReason">Reason</label>
+            <select id="withdrawalReason" name="reason"><option>Left School</option><option>TC Issued</option></select>
+          </div>
+          <div class="form-group js-tc-number" hidden><label for="withdrawalTcNumber">TC number (optional)</label>
+            <input id="withdrawalTcNumber" name="tc_number" maxlength="60" disabled>
+          </div>
+        </div>
+        <div class="actions-row">
+          <button type="submit" class="btn btn-primary">Save withdrawal</button>
+          <button type="button" class="btn btn-outline js-cancel-withdrawal">Cancel</button>
+        </div>
+      </form>
+    </dialog>`);
+    const dialog = root.querySelector('.withdrawal-dialog');
+    const form = dialog.querySelector('form');
+    const certificateGroup = dialog.querySelector('.js-tc-number');
+    const fields = form.elements;
+    let studentId;
+    const showCertificate = () => {
+      const isTc = fields.reason.value === 'TC Issued';
+      certificateGroup.hidden = !isTc;
+      fields.tc_number.disabled = !isTc;
+      certificateGroup.style.display = isTc ? '' : 'none';
+    };
+    for (const button of buttons) {
+      button.addEventListener('click', () => {
+        studentId = Number(button.dataset.withdrawStudent);
+        form.reset();
+        fields.exit_date.value = todayIso();
+        dialog.querySelector('.js-withdrawal-student').textContent = button.dataset.studentName;
+        showCertificate();
+        dialog.showModal();
+      });
+    }
+    fields.reason.addEventListener('change', showCertificate);
+    dialog.querySelector('.js-cancel-withdrawal').addEventListener('click', () => dialog.close());
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const submit = form.querySelector('[type="submit"]');
+      submit.disabled = true;
+      try {
+        await api().post(`/api/schools/${schoolId}/students/${studentId}/withdrawal`, Object.fromEntries(new FormData(form)));
+        dialog.close();
+        toast('Withdrawal recorded.');
+        await refresh();
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        submit.disabled = false;
+      }
+    });
+  }
+
+  function alterationResolution(issue) {
+    const { fmtDate } = app();
+    if (issue.resolved_at) {
+      const late = issue.resolved_at.slice(0, 10) > issue.resolution_due_date;
+      return `<span class="small text-muted">Completed ${fmtDate(issue.resolved_at)} · ${Number(issue.resolution_days)} calendar day(s) · Due ${fmtDate(issue.resolution_due_date)}</span>
+        ${late ? '<span class="badge badge-yellow">Completed late</span>' : ''}`;
+    }
+    return `<span class="small text-muted">Resolve by ${fmtDate(issue.resolution_due_date)}</span>
+      ${Number(issue.resolution_overdue) ? '<span class="badge badge-magenta">Overdue</span>' : ''}`;
+  }
+
+  function alterationGoodBadge(issue) {
+    return Number(issue.reported_good) === 1 ? '<span class="badge badge-green">Good · reported within 4 days</span>' : '';
+  }
 
   // =========================================================================
   // 1. DASHBOARD (Live MySQL Stats for Admin / KAM / Principal)
@@ -26,7 +113,7 @@ window.SoCoViews = (() => {
     if (user.role === 'admin' || user.role === 'kam') {
       cards.push({ label: user.role === 'admin' ? 'Total Schools' : 'Assigned Schools', val: s.total_schools, cls: 'accent-green' });
     }
-    cards.push({ label: 'Total Students', val: s.total_students, cls: '' });
+    cards.push({ label: 'Active Students', val: s.total_students, cls: '' });
     if (user.role === 'admin') {
       cards.push({ label: 'Total Orders', val: s.total_orders, cls: '' });
     }
@@ -71,7 +158,7 @@ window.SoCoViews = (() => {
               <td><div>${esc(i.student_name)}</div><div class="small text-muted">${esc(i.school_name)}</div></td>
               <td>${esc(i.product_name)}</td>
               <td>${esc(i.category)}</td>
-              <td>${badge(i.status)}</td>
+              <td>${badge(i.status)} ${alterationGoodBadge(i)}</td>
             </tr>`
             )
             .join('')}</tbody>
@@ -90,7 +177,22 @@ window.SoCoViews = (() => {
           .join('')}</ul>`
       : '<div class="empty-state">No recent activity logged.</div>';
 
+    const followUps = data.alterationFollowUps || [];
+    const followUpPanel = followUps.length ? `<div class="card">
+      <div class="card-header"><h2 class="card-title">Alteration follow-ups (${followUps.length})</h2></div>
+      <div class="table-wrap"><table class="data-table">
+        <thead><tr><th>Student / School</th><th>Product</th><th>Delivered</th><th>Follow up by</th></tr></thead>
+        <tbody>${followUps.map((item) => `<tr>
+          <td>${esc(item.student_name)}<div class="small text-muted">${esc(item.school_name)}</div></td>
+          <td>${esc(item.product_name)}</td>
+          <td>${fmtDate(item.actual_delivery_date)}</td>
+          <td><span class="badge badge-yellow">${fmtDate(item.follow_up_by)}</span></td>
+        </tr>`).join('')}</tbody>
+      </table></div>
+    </div>` : '';
+
     root.innerHTML = `
+      ${followUpPanel}
       <div class="stats-grid">
         ${cards
           .map(
@@ -415,6 +517,7 @@ window.SoCoViews = (() => {
             <form id="addStudentForm" class="form-grid-3">
               <div class="form-group"><label>Student Name *</label><input type="text" name="student_name" required placeholder="Full name"></div>
               <div class="form-group"><label>Admission No *</label><input type="text" name="admission_no" required placeholder="e.g. ADM-2026-01"></div>
+              <div class="form-group"><label>Actual Admission Date</label><input type="date" name="admission_date" required></div>
               <div class="form-group">
                 <label>Class &amp; Section *</label>
                 <select name="section_id" required>
@@ -438,7 +541,8 @@ window.SoCoViews = (() => {
       ${adminPanels}
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">${esc(s.school_name)} — Class-wise Students (${detail.students.length})</h2>
+          <h2 class="card-title">${esc(s.school_name)} — Class-wise Students (${detail.students.filter((student) => !student.exit_date).length} active)</h2>
+          <a href="#roster?school_id=${s.id}" class="btn btn-outline btn-sm">Admissions &amp; Coordinators</a>
           <a href="#orders?school_id=${s.id}" class="btn btn-primary btn-sm">View School Orders</a>
         </div>
         ${addStudentBar}
@@ -446,7 +550,7 @@ window.SoCoViews = (() => {
           ${
             detail.students.length
               ? `<table class="data-table">
-                  <thead><tr><th>Admission No</th><th>Student Name</th><th>Class</th><th>Section</th><th>Academic Year</th><th>Parent Phone</th></tr></thead>
+                  <thead><tr><th>Admission No</th><th>Student Name</th><th>Class</th><th>Section</th><th>Academic Year</th><th>Parent Phone</th><th>Enrollment</th></tr></thead>
                   <tbody>${detail.students
                     .map(
                       (st) => `<tr>
@@ -456,6 +560,7 @@ window.SoCoViews = (() => {
                       <td>${esc(st.section_name)}</td>
                       <td>${esc(st.year_label)}</td>
                       <td>${esc(st.parent_phone || '—')}</td>
+                      <td>${studentEnrollment(st)} ${st.exit_date ? '' : `<button type="button" class="btn btn-outline btn-sm" data-withdraw-student="${st.id}" data-student-name="${esc(st.student_name)}">Record withdrawal</button>`}</td>
                     </tr>`
                     )
                     .join('')}</tbody>
@@ -466,6 +571,7 @@ window.SoCoViews = (() => {
       </div>`;
 
     if (user.role === 'admin') {
+      bindWithdrawal(root, schoolId, () => renderSchoolDetail(root, user, schoolId));
       document.getElementById('editSchoolForm')?.addEventListener('submit', async (e) => {
         e.preventDefault();
         const fd = new FormData(e.target);
@@ -523,6 +629,7 @@ window.SoCoViews = (() => {
           await api().post(`/api/schools/${schoolId}/students`, {
             student_name: fd.get('student_name'),
             admission_no: fd.get('admission_no'),
+            admission_date: fd.get('admission_date'),
             section_id: Number(fd.get('section_id')),
             academic_year_id: Number(fd.get('academic_year_id')),
             parent_phone: fd.get('parent_phone'),
@@ -968,9 +1075,10 @@ window.SoCoViews = (() => {
         }
         stSel.innerHTML = '<option value="">Loading students...</option>';
         const det = await api().get(`/api/schools/${sid}`);
-        stSel.innerHTML = det.students.length
+        const activeStudents = det.students.filter((student) => !student.exit_date);
+        stSel.innerHTML = activeStudents.length
           ? '<option value="">-- Select Student --</option>' +
-            det.students
+            activeStudents
               .map((st) => `<option value="${st.id}">${esc(st.student_name)} (${esc(st.admission_no)}) — ${esc(st.class_name)}-${esc(st.section_name)}</option>`)
               .join('')
           : '<option value="">No students registered in this school</option>';
@@ -1200,12 +1308,11 @@ window.SoCoViews = (() => {
           <tbody>
             ${items
               .map((r) => {
-                const isDelivered = r.delivery_status === 'Delivered';
-                const issueCell = isDelivered
+                const issueCell = Number(r.alteration_eligible) === 1
                   ? user.role === 'admin'
                     ? badge('Available')
                     : `<a href="#issues?order_item_id=${r.order_item_id}" class="btn btn-magenta btn-sm">Raise Issue</a>`
-                  : '<span class="badge badge-neutral">Not Available</span>';
+                  : badge(r.delivery_status === 'Delivered' && r.actual_delivery_date ? 'Window closed' : 'Not available');
                 return `<tr>
                   <td><div class="fw-600">${esc(r.student_name)}</div><div class="small text-muted">${esc(r.class_name)}-${esc(r.section_name)}</div></td>
                   <td>${esc(r.school_name)}</td>
@@ -1215,7 +1322,9 @@ window.SoCoViews = (() => {
                   <td>${issueCell}</td>
                   <td>
                     ${
-                      canEdit
+                      canEdit && Number(r.is_top_up)
+                        ? `<a href="#top-ups?school_id=${r.school_id}" class="btn btn-outline btn-sm">Update top-up quantities</a>`
+                        : canEdit
                         ? `<form class="actions-row delivRowForm" data-id="${r.order_item_id}">
                             <select name="status" class="input-inline">${DELIV_STATUSES.map((st) => `<option ${r.delivery_status === st ? 'selected' : ''}>${st}</option>`).join('')}</select>
                             <input type="date" name="expected_delivery_date" class="input-inline" value="${esc(r.expected_delivery_date || '')}" title="Expected">
@@ -1262,7 +1371,7 @@ window.SoCoViews = (() => {
   }
 
   // =========================================================================
-  // 10. POST-DELIVERY ISSUES (Strictly Delivered Products Only + Image Upload)
+  // 10. POST-DELIVERY ISSUES (Strictly Within 10 days of delivery + Image Upload)
   // =========================================================================
   async function renderIssues(root, user, initialParams = new URLSearchParams()) {
     const { esc, badge, fmtDate, todayIso, toast } = app();
@@ -1278,7 +1387,7 @@ window.SoCoViews = (() => {
         ? `<div class="card">
             <div class="card-header">
               <h2 class="card-title">Raise Issue Against Delivered Product</h2>
-              <span class="badge badge-green">Delivered Products Only</span>
+              <span class="badge badge-green">Within 10 days of delivery</span>
             </div>
             <div class="card-body">
               ${
@@ -1292,7 +1401,7 @@ window.SoCoViews = (() => {
                             ${eligibleRes.items
                               .map(
                                 (it) =>
-                                  `<option value="${it.order_item_id}" ${String(preItem) === String(it.order_item_id) ? 'selected' : ''}>${esc(it.school_name)} | ${esc(it.student_name)} (${esc(it.class_name)}-${esc(it.section_name)}) — ${esc(it.product_name)} [Delivered ${fmtDate(it.actual_delivery_date)}]</option>`
+                                  `<option value="${it.order_item_id}" ${String(preItem) === String(it.order_item_id) ? 'selected' : ''}>${esc(it.school_name)} | ${esc(it.student_name)} (${esc(it.class_name)}-${esc(it.section_name)}) — ${esc(it.product_name)} [Report by ${fmtDate(it.alteration_deadline)}]</option>`
                               )
                               .join('')}
                           </select>
@@ -1305,13 +1414,12 @@ window.SoCoViews = (() => {
                             ${ISSUE_CATS.map((c) => `<option>${c}</option>`).join('')}
                           </select>
                         </div>
-                        <div class="form-group"><label>Date Reported *</label><input type="date" name="reported_date" value="${todayIso()}" required></div>
                         <div class="form-group form-span-2"><label>Issue Description *</label><textarea name="description" rows="2" required placeholder="Describe fitting, stitching, or fabric issue..."></textarea></div>
                         <div class="form-group form-span-2"><label>Optional Image Attachment (JPG, PNG, WEBP — max 3 MB)</label><input type="file" name="attachment" accept="image/jpeg,image/png,image/webp"></div>
                       </div>
                       <div style="margin-top:14px;"><button type="submit" id="submitIssueBtn" class="btn btn-magenta">Submit Post-Delivery Issue</button></div>
                     </form>`
-                  : '<div class="empty-state">No delivered products available yet. Issue reporting activates per product only after delivery.</div>'
+                  : '<div class="empty-state">No delivered products are within the alteration window yet. Issue reporting activates per product only after delivery.</div>'
               }
             </div>
           </div>`
@@ -1362,7 +1470,8 @@ window.SoCoViews = (() => {
             <div>
               <span class="fw-600">${esc(iss.issue_code)}</span> &nbsp;${badge(iss.status)} <span class="badge badge-neutral">${esc(iss.category)}</span>
             </div>
-            <div class="small text-muted">Reported ${fmtDate(iss.reported_date)} by ${esc(iss.reported_by_name)} | Delivered ${fmtDate(iss.actual_delivery_date)}</div>
+            <div class="small text-muted">Reported ${fmtDate(iss.reported_date)} by ${esc(iss.reported_by_name)} | Delivered ${fmtDate(iss.actual_delivery_date)} ${alterationGoodBadge(iss)}</div>
+            <div>${alterationResolution(iss)}</div>
           </div>
 
           <div class="info-grid" style="margin-bottom:8px;">
@@ -1444,7 +1553,7 @@ window.SoCoViews = (() => {
       btn.textContent = 'Submitting...';
       try {
         const res = await api().postForm('/api/issues', new FormData(e.target));
-        toast(`Issue ${res.issue_code} submitted successfully.`);
+        toast(res.reported_good ? `Good · issue ${res.issue_code} reported within 4 days.` : `Issue ${res.issue_code} submitted successfully.`);
         e.target.reset();
         loadIssues();
       } catch (err) {
@@ -1889,6 +1998,7 @@ window.SoCoViews = (() => {
           <div class="card-body">
             <form id="kamAddStudentForm" class="form-grid-3">
               <div class="form-group"><label>Admission Number / Student ID *</label><input type="text" name="admission_no" required placeholder="e.g. ABC-2026-105"></div>
+              <div class="form-group"><label>Actual Admission Date</label><input type="date" name="admission_date" required></div>
               <div class="form-group"><label>Student Name *</label><input type="text" name="student_name" required placeholder="Full name"></div>
               <div class="form-group"><label>Gender</label><select name="gender"><option>Male</option><option>Female</option><option>Other</option></select></div>
               <div class="form-group"><label>Date of Birth</label><input type="date" name="date_of_birth"></div>
@@ -1938,7 +2048,7 @@ window.SoCoViews = (() => {
 
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">Students in ${esc(ctx.class_name)} - Section ${esc(ctx.section_name)} (${students.length})</h2>
+          <h2 class="card-title">Students in ${esc(ctx.class_name)} - Section ${esc(ctx.section_name)} (${students.filter((student) => !student.exit_date).length} active)</h2>
           <input type="text" id="kamSecStudentSearch" class="input-inline" placeholder="Search name or admission no...">
         </div>
         <div class="table-wrap">
@@ -1954,6 +2064,7 @@ window.SoCoViews = (() => {
                       <th>Products</th>
                       <th>Measurement</th>
                       <th>Delivered</th>
+                      <th>Enrollment</th>
                       <th>Profile</th>
                     </tr>
                   </thead>
@@ -1968,6 +2079,7 @@ window.SoCoViews = (() => {
                         <td class="fw-600">${st.product_count}</td>
                         <td>${st.meas_done} / ${st.product_count}</td>
                         <td>${st.deliv_done} / ${st.product_count}</td>
+                        <td>${studentEnrollment(st)}</td>
                         <td><a href="#orders/school/${schoolId}/student/${st.id}" class="btn btn-primary btn-sm">Open Profile &rarr;</a></td>
                       </tr>`
                       )
@@ -2134,7 +2246,8 @@ window.SoCoViews = (() => {
       perms.can_update_delivery_date;
     const showActions = canSaveTracking || perms.can_edit_products || perms.can_delete_products;
 
-    const addProductCard = perms.can_add_products
+    const canAddProduct = perms.can_add_products && !st.exit_date;
+    const addProductCard = canAddProduct
       ? `<div class="card" id="stAddProdCard" style="display:none;">
           <div class="card-header">
             <h2 class="card-title">Add Product for ${esc(st.student_name)}</h2>
@@ -2194,7 +2307,8 @@ window.SoCoViews = (() => {
           <span class="fw-600" style="color:var(--color-black);">${esc(st.student_name)}</span>
         </div>
         <div class="actions-row">
-          ${perms.can_add_products ? '<button type="button" id="openStAddProd" class="btn btn-primary btn-sm">+ Add Product</button>' : ''}
+          ${canAddProduct ? '<button type="button" id="openStAddProd" class="btn btn-primary btn-sm">+ Add Product</button>' : ''}
+          ${perms.can_edit_students && !st.exit_date ? `<button type="button" class="btn btn-outline btn-sm" data-withdraw-student="${st.id}" data-student-name="${esc(st.student_name)}">Record withdrawal</button>` : ''}
           <a href="#orders/school/${schoolId}/class/${st.class_id}/section/${st.section_id}" class="btn btn-outline btn-sm">&larr; Back to Section</a>
         </div>
       </div>
@@ -2212,6 +2326,7 @@ window.SoCoViews = (() => {
             <div><div class="info-item-label">School</div><div class="info-item-value">${esc(st.school_name)}</div></div>
             <div><div class="info-item-label">Class &amp; Section</div><div class="info-item-value">${esc(st.class_name)} - ${esc(st.section_name)}</div></div>
             <div><div class="info-item-label">Parent / Contact</div><div class="info-item-value">${esc(st.parent_name || '—')} ${st.parent_phone ? '(' + esc(st.parent_phone) + ')' : ''}</div></div>
+            <div><div class="info-item-label">Enrollment</div><div class="info-item-value">${studentEnrollment(st)}</div></div>
             <div><div class="info-item-label">Total Products</div><div class="info-item-value">${sum.total_products}</div></div>
             <div><div class="info-item-label">Measurement Summary</div><div class="info-item-value" style="color:var(--color-green-dark);">${sum.measurements_completed} Done / ${sum.measurements_pending} Pending</div></div>
             <div><div class="info-item-label">Delivery Summary</div><div class="info-item-value" style="color:var(--color-green-dark);">${sum.products_delivered} Delivered / ${sum.products_pending} Pending</div></div>
@@ -2288,9 +2403,9 @@ window.SoCoViews = (() => {
                           </td>
                           <td>
                             ${
-                              isDelivered
+                              Number(p.alteration_eligible) === 1
                                 ? `<a href="#issues?order_item_id=${p.order_item_id}" class="btn btn-magenta btn-sm">Raise / View Issue</a>`
-                                : '<span class="badge badge-neutral">Not Available</span>'
+                                : p.issue_count > 0 ? '<a href="#issues">View issues</a>' : badge(isDelivered && p.actual_delivery_date ? 'Window closed' : 'Not available')
                             }
                           </td>
                           ${
@@ -2312,7 +2427,9 @@ window.SoCoViews = (() => {
         </div>
       </div>`;
 
-    if (perms.can_add_products) {
+    bindWithdrawal(root, schoolId, () => renderKamStudentProfile(root, schoolId, studentId));
+
+    if (canAddProduct) {
       const card = document.getElementById('stAddProdCard');
       const toggle = () => {
         card.style.display = card.style.display === 'none' ? 'block' : 'none';
@@ -2421,7 +2538,7 @@ window.SoCoViews = (() => {
       ? `<div class="card">
           <div class="card-header">
             <h2 class="card-title">Report Issue on Delivered Product</h2>
-            <span class="badge badge-green">Delivered Products Only</span>
+            <span class="badge badge-green">Within 10 days of delivery</span>
           </div>
           <div class="card-body">
             <form id="kamRaiseIssueForm" enctype="multipart/form-data">
@@ -2433,7 +2550,7 @@ window.SoCoViews = (() => {
                     ${eligibleItems
                       .map(
                         (it) =>
-                          `<option value="${it.order_item_id}" ${String(preItem) === String(it.order_item_id) ? 'selected' : ''}>${esc(it.school_name)} | ${esc(it.student_name)} (${esc(it.class_name)}-${esc(it.section_name)}) — ${esc(it.product_name)} [Delivered ${fmtDate(it.actual_delivery_date)}]</option>`
+                          `<option value="${it.order_item_id}" ${String(preItem) === String(it.order_item_id) ? 'selected' : ''}>${esc(it.school_name)} | ${esc(it.student_name)} (${esc(it.class_name)}-${esc(it.section_name)}) — ${esc(it.product_name)} [Report by ${fmtDate(it.alteration_deadline)}]</option>`
                       )
                       .join('')}
                   </select>
@@ -2445,7 +2562,6 @@ window.SoCoViews = (() => {
                     ${ISSUE_CATS.map((c) => `<option>${c}</option>`).join('')}
                   </select>
                 </div>
-                <div class="form-group"><label>Reported Date *</label><input type="date" name="reported_date" value="${todayIso()}" required></div>
                 <div class="form-group form-span-2"><label>Issue Description *</label><textarea name="description" rows="2" required placeholder="Describe the issue..."></textarea></div>
               </div>
               <div style="margin-top:12px;"><button type="submit" class="btn btn-magenta btn-sm">Submit Issue</button></div>
@@ -2476,7 +2592,8 @@ window.SoCoViews = (() => {
                 </td>
                 <td class="fw-600">${esc(iss.product_name)}</td>
                 <td>
-                  <div class="fw-600">${esc(iss.category)} <span class="small text-muted">(${esc(iss.issue_code)} &bull; ${fmtDate(iss.reported_date)})</span></div>
+                  <div class="fw-600">${esc(iss.category)} <span class="small text-muted">(${esc(iss.issue_code)} &bull; ${fmtDate(iss.reported_date)})</span> ${alterationGoodBadge(iss)}</div>
+                  <div>${alterationResolution(iss)}</div>
                   <div class="small">${esc(iss.description)}</div>
                   ${iss.resolution_remarks ? `<div class="small text-muted" style="margin-top:3px;"><strong>Update:</strong> ${esc(iss.resolution_remarks)}</div>` : ''}
                 </td>
@@ -2510,7 +2627,7 @@ window.SoCoViews = (() => {
       e.preventDefault();
       try {
         const res = await api().postForm('/api/issues', new FormData(e.target));
-        toast(`Issue ${res.issue_code} reported.`);
+        toast(res.reported_good ? `Good · issue ${res.issue_code} reported within 4 days.` : `Issue ${res.issue_code} reported.`);
         renderKamIssues(root);
       } catch (err) {
         toast(err.message, 'error');

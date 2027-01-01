@@ -4,14 +4,14 @@ const db = require('./db');
 
 function parseCookies(req) {
   const header = req.headers.cookie || '';
-  const cookies = {};
+  const cookies = Object.create(null);
   if (!header) return cookies;
   for (const pair of header.split(';')) {
     const idx = pair.indexOf('=');
     if (idx === -1) continue;
     const key = pair.slice(0, idx).trim();
     const val = pair.slice(idx + 1).trim();
-    cookies[key] = decodeURIComponent(val);
+    try { cookies[key] = decodeURIComponent(val); } catch { /* Ignore malformed cookies. */ }
   }
   return cookies;
 }
@@ -23,19 +23,23 @@ function readJsonBody(req, maxBytes = 1024 * 1024) {
     req.on('data', (chunk) => {
       size += chunk.length;
       if (size > maxBytes) {
-        req.destroy();
-        return reject(new Error('Request body too large.'));
+        if (size - chunk.length <= maxBytes) {
+          chunks.length = 0;
+          reject(Object.assign(new Error('Request body too large.'), { statusCode: 413 }));
+        }
+        return;
       }
       chunks.push(chunk);
     });
     req.on('error', reject);
     req.on('end', () => {
+      if (size > maxBytes) return;
       const raw = Buffer.concat(chunks).toString('utf8').trim();
       if (!raw) return resolve({});
       try {
         resolve(JSON.parse(raw));
       } catch {
-        reject(new Error('Invalid JSON payload.'));
+        reject(Object.assign(new Error('Invalid JSON payload.'), { statusCode: 400 }));
       }
     });
   });

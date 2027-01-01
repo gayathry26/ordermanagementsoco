@@ -7,14 +7,14 @@ const { readJsonBody, sendJson, sendError, cleanDate, todayDate, logActivity } =
 const { fetchOrderItems } = require('./orders');
 
 async function listDeliveries(req, res, urlObj) {
-  const session = authenticateRequest(req, res, false);
-  if (!session || !requireRoles(session, res, ['admin', 'principal'])) return;
+  const session = await authenticateRequest(req, res, false);
+  if (!session || !requireRoles(session, res, ['admin', 'principal', 'coordinator'])) return;
   const items = await fetchOrderItems(session.user, urlObj.searchParams);
   sendJson(res, 200, { ok: true, items });
 }
 
 async function updateDelivery(req, res, orderItemId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['admin', 'kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -25,7 +25,8 @@ async function updateDelivery(req, res, orderItemId) {
 
   const row = await db.queryOne(
     `SELECT oi.id, so.school_id, st.student_name, p.product_name,
-            d.status AS old_status, d.actual_delivery_date AS old_actual_date
+            d.status AS old_status, d.actual_delivery_date AS old_actual_date,
+            EXISTS (SELECT 1 FROM top_up_orders t WHERE t.order_id = so.id) AS is_top_up
      FROM order_items oi
      INNER JOIN school_orders so ON so.id = oi.order_id
      INNER JOIN students st ON st.id = so.student_id
@@ -36,6 +37,7 @@ async function updateDelivery(req, res, orderItemId) {
   );
 
   if (!row) return sendError(res, 404, 'Delivery record not found.');
+  if (Number(row.is_top_up)) return sendError(res, 409, 'Record delivered quantities on the Top-up Orders page.');
 
   const nextStatus = hasStatusInput ? String(b.status).trim() : row.old_status;
   let nextActualDate = hasActualDateInput ? cleanDate(b.actual_delivery_date) : row.old_actual_date;

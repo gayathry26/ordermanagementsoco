@@ -14,6 +14,7 @@ const config = require('../src/config');
 const { hashPassword } = require('../src/security');
 
 async function main() {
+  if (config.production) throw new Error('Use the production migration and bootstrap jobs.');
   const loadDemo = process.argv.includes('--demo');
   const adminUsername = process.env.SOCO_ADMIN_USER || 'admin';
   const adminPassword = process.env.SOCO_ADMIN_PASS || 'Admin@123';
@@ -35,6 +36,10 @@ async function main() {
     console.log('✓ Production database schema imported successfully.');
 
     await conn.query(`USE \`${config.db.database}\``);
+
+    const db = require('../src/db');
+    await db.ensureSchoolWorkflows(conn);
+    await db.ensureRuntimeTables(conn);
 
     // 2. Create/update Production Admin account with Node crypto.scrypt hash
     const [[adminRole]] = await conn.query("SELECT id FROM roles WHERE slug = 'admin' LIMIT 1");

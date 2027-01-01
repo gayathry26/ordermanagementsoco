@@ -5,7 +5,7 @@ const { authenticateRequest, requireRoles } = require('../rbac');
 const { readJsonBody, sendJson, sendError, logActivity } = require('../httpUtils');
 
 async function listProducts(req, res, urlObj) {
-  const session = authenticateRequest(req, res, false);
+  const session = await authenticateRequest(req, res, false);
   if (!session || !requireRoles(session, res, ['admin', 'principal'])) return;
 
   const activeOnly = urlObj.searchParams.get('active') === '1';
@@ -22,7 +22,7 @@ async function listProducts(req, res, urlObj) {
 }
 
 async function createProduct(req, res) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['admin'])) return;
 
   const b = await readJsonBody(req);
@@ -53,7 +53,7 @@ async function createProduct(req, res) {
 }
 
 async function toggleProduct(req, res, productId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['admin'])) return;
 
   await db.query('UPDATE products SET is_active = IF(is_active = 1, 0, 1) WHERE id = ?', [productId]);

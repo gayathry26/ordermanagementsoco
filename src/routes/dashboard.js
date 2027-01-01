@@ -2,18 +2,25 @@
 
 const config = require('../config');
 const db = require('../db');
-const { authenticateRequest, schoolScopeSql } = require('../rbac');
-const { sendJson } = require('../httpUtils');
+const { authenticateRequest, schoolScopeSql, getKamPermittedSchoolIds } = require('../rbac');
+const { sendJson, todayDate } = require('../httpUtils');
 
 async function handleDashboard(req, res) {
-  const session = authenticateRequest(req, res, false);
+  const session = await authenticateRequest(req, res, false);
   if (!session) return;
   const user = session.user;
 
   const scId = await schoolScopeSql(user, 'id');
   const scSchool = await schoolScopeSql(user, 'school_id');
   const scOrder = await schoolScopeSql(user, 'so.school_id');
-  const scIssue = await schoolScopeSql(user, 'i.school_id');
+  const issueIds = user.role === 'kam' ? await getKamPermittedSchoolIds(user.id, 'can_view_issues') : null;
+  const issueScope = column => issueIds === null ? schoolScopeSql(user, column) : {
+    clause: issueIds.length ? column + ' IN (' + issueIds.map(() => '?').join(',') + ')' : '1=0',
+    params: issueIds,
+  };
+  const scIssue = await issueScope('i.school_id');
+  const scFollowUps = await issueScope('so.school_id');
+  const today = todayDate();
 
   const scalar = async (sql, params) => {
     const row = await db.queryOne(sql, params);
@@ -32,7 +39,7 @@ async function handleDashboard(req, res) {
     openIssues,
   ] = await Promise.all([
     scalar(`SELECT COUNT(*) FROM schools WHERE ${scId.clause} AND is_active = 1`, scId.params),
-    scalar(`SELECT COUNT(*) FROM students WHERE ${scSchool.clause}`, scSchool.params),
+    scalar(`SELECT COUNT(*) FROM students WHERE (${scSchool.clause}) AND NOT EXISTS (SELECT 1 FROM student_withdrawals sw WHERE sw.student_id = students.id)`, scSchool.params),
     scalar(`SELECT COUNT(*) FROM school_orders WHERE ${scSchool.clause} AND is_archived = 0`, scSchool.params),
     scalar(
       `SELECT COUNT(*) FROM measurements m
@@ -62,10 +69,10 @@ async function handleDashboard(req, res) {
        WHERE ${scOrder.clause} AND so.is_archived = 0 AND oi.is_cancelled = 0 AND d.status <> 'Delivered'`,
       scOrder.params
     ),
-    scalar(`SELECT COUNT(*) FROM issues WHERE ${scSchool.clause}`, scSchool.params),
+    scalar(`SELECT COUNT(*) FROM issues i WHERE ${scIssue.clause}`, scIssue.params),
     scalar(
-      `SELECT COUNT(*) FROM issues WHERE ${scSchool.clause} AND status IN ('Open','Under Review','In Progress')`,
-      scSchool.params
+      `SELECT COUNT(*) FROM issues i WHERE ${scIssue.clause} AND status IN ('Open','Under Review','In Progress')`,
+      scIssue.params
     ),
   ]);
 
@@ -83,8 +90,8 @@ async function handleDashboard(req, res) {
   for (const r of delivRows) deliveryBreakdown[r.status] = Number(r.cnt);
 
   const issueRows = await db.query(
-    `SELECT category, COUNT(*) AS cnt FROM issues WHERE ${scSchool.clause} GROUP BY category`,
-    scSchool.params
+    `SELECT category, COUNT(*) AS cnt FROM issues i WHERE ${scIssue.clause} GROUP BY category`,
+    scIssue.params
   );
   const issueBreakdown = {};
   for (const cat of config.enums.issueCategories) issueBreakdown[cat] = 0;
@@ -92,15 +99,33 @@ async function handleDashboard(req, res) {
 
   const recentIssues = await db.query(
     `SELECT i.id, i.issue_code, i.category, i.status, i.reported_date,
-            s.school_name, st.student_name, p.product_name
+            s.school_name, st.student_name, p.product_name,
+            DATEDIFF(i.reported_date, d.actual_delivery_date) BETWEEN 0 AND ${config.alterationGoodDays} AS reported_good
      FROM issues i
      INNER JOIN schools s ON s.id = i.school_id
      INNER JOIN students st ON st.id = i.student_id
      INNER JOIN products p ON p.id = i.product_id
+     INNER JOIN deliveries d ON d.id = i.delivery_id
      WHERE ${scIssue.clause}
      ORDER BY i.created_at DESC
      LIMIT 6`,
     scIssue.params
+  );
+
+  const alterationFollowUps = await db.query(
+    `SELECT oi.id AS order_item_id, s.school_name, st.student_name, p.product_name, d.actual_delivery_date,
+            DATE_ADD(d.actual_delivery_date, INTERVAL ${config.alterationGoodDays} DAY) AS follow_up_by
+     FROM deliveries d
+     INNER JOIN order_items oi ON oi.id = d.order_item_id
+     INNER JOIN school_orders so ON so.id = oi.order_id
+     INNER JOIN schools s ON s.id = so.school_id
+     INNER JOIN students st ON st.id = so.student_id
+     INNER JOIN products p ON p.id = oi.product_id
+     WHERE ${scFollowUps.clause} AND d.status = 'Delivered' AND oi.is_cancelled = 0 AND so.is_archived = 0
+       AND d.actual_delivery_date BETWEEN DATE_SUB(?, INTERVAL ${config.alterationGoodDays} DAY) AND ?
+       AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.order_item_id = oi.id)
+     ORDER BY d.actual_delivery_date ASC, oi.id ASC`,
+    [...scFollowUps.params, today, today]
   );
 
   let recentLogs = [];
@@ -141,6 +166,7 @@ async function handleDashboard(req, res) {
       issue_breakdown: issueBreakdown,
     },
     recentIssues,
+    alterationFollowUps,
     recentLogs,
   });
 }

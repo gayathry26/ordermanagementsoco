@@ -1,12 +1,13 @@
 'use strict';
 
 const db = require('../db');
+const { revokeUserSessions } = require('../sessions');
 const { authenticateRequest, requireRoles, PERMISSION_KEYS, emptyPermissions } = require('../rbac');
 const { hashPassword } = require('../security');
 const { readJsonBody, sendJson, sendError, logActivity } = require('../httpUtils');
 
 async function listKams(req, res) {
-  const session = authenticateRequest(req, res, false);
+  const session = await authenticateRequest(req, res, false);
   if (!session || !requireRoles(session, res, ['admin'])) return;
 
   const [kams, schools, links, permsRows] = await Promise.all([
@@ -49,7 +50,7 @@ async function listKams(req, res) {
 }
 
 async function createKam(req, res) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['admin'])) return;
 
   const b = await readJsonBody(req);
@@ -86,7 +87,7 @@ async function createKam(req, res) {
  * Permissions NOT explicitly checked remain 0 (denied).
  */
 async function updateKamAssignments(req, res, kamId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['admin'])) return;
 
   const b = await readJsonBody(req);
@@ -170,7 +171,7 @@ async function updateKamAssignments(req, res, kamId) {
 }
 
 async function toggleKamActive(req, res, kamId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['admin'])) return;
 
   const kam = await db.queryOne(
@@ -182,6 +183,7 @@ async function toggleKamActive(req, res, kamId) {
 
   const nextActive = Number(kam.is_active) === 1 ? 0 : 1;
   await db.query('UPDATE users SET is_active = ? WHERE id = ?', [nextActive, kamId]);
+  if (!nextActive) await revokeUserSessions(kamId);
   await logActivity(
     req,
     session.user,
@@ -195,7 +197,7 @@ async function toggleKamActive(req, res, kamId) {
 }
 
 async function resetKamPassword(req, res, kamId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['admin'])) return;
 
   const b = await readJsonBody(req);
@@ -212,6 +214,7 @@ async function resetKamPassword(req, res, kamId) {
   if (!kam) return sendError(res, 404, 'KAM account not found.');
 
   await db.query('UPDATE users SET password_hash = ? WHERE id = ?', [hashPassword(newPassword), kamId]);
+  await revokeUserSessions(kamId);
   await logActivity(req, session.user, 'RESET_KAM_PASSWORD', 'user', kamId, `Reset password for KAM ${kam.username}`);
   sendJson(res, 200, { ok: true, username: kam.username, password: newPassword });
 }

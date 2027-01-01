@@ -2,6 +2,7 @@
 
 const config = require('../config');
 const db = require('../db');
+const { admissionDate, saveAdmission } = require('../admissions');
 const {
   authenticateRequest,
   requireRoles,
@@ -105,14 +106,14 @@ function normalizeProductStatus(val) {
 // 1. ASSIGNED SCHOOLS LIST (Dashboard & Orders Root)
 // ============================================================================
 async function listAssignedSchools(req, res) {
-  const session = authenticateRequest(req, res, false);
+  const session = await authenticateRequest(req, res, false);
   if (!session || !requireRoles(session, res, ['kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
   const schools = await db.query(
     `SELECT s.id, s.school_code, s.school_name, s.address, s.contact_person, s.contact_number,
             (SELECT COUNT(*) FROM classes c WHERE c.school_id = s.id) AS total_classes,
-            (SELECT COUNT(*) FROM students st WHERE st.school_id = s.id) AS total_students,
+            (SELECT COUNT(*) FROM students st LEFT JOIN student_withdrawals sw ON sw.student_id = st.id WHERE st.school_id = s.id AND sw.student_id IS NULL) AS total_students,
             (SELECT COUNT(*) FROM measurements m
              INNER JOIN order_items oi ON oi.id = m.order_item_id AND oi.is_cancelled = 0
              INNER JOIN school_orders so ON so.id = oi.order_id
@@ -170,7 +171,7 @@ async function listAssignedSchools(req, res) {
 // 2 & 3. SCHOOL WORKSPACE -> CLASS MANAGEMENT
 // ============================================================================
 async function getAssignedSchoolDetail(req, res, schoolId) {
-  const session = authenticateRequest(req, res, false);
+  const session = await authenticateRequest(req, res, false);
   if (!session || !requireRoles(session, res, ['kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -186,7 +187,7 @@ async function getAssignedSchoolDetail(req, res, schoolId) {
     db.query(
       `SELECT c.id, c.class_name, c.academic_year_id, c.remarks, c.sort_order, ay.year_label,
               (SELECT COUNT(*) FROM sections sec WHERE sec.class_id = c.id) AS section_count,
-              (SELECT COUNT(*) FROM students st WHERE st.class_id = c.id) AS student_count
+              (SELECT COUNT(*) FROM students st LEFT JOIN student_withdrawals sw ON sw.student_id = st.id WHERE st.class_id = c.id AND sw.student_id IS NULL) AS student_count
        FROM classes c
        LEFT JOIN academic_years ay ON ay.id = c.academic_year_id
        WHERE c.school_id = ?
@@ -202,7 +203,7 @@ async function getAssignedSchoolDetail(req, res, schoolId) {
 }
 
 async function createClassByKam(req, res, schoolId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -234,7 +235,7 @@ async function createClassByKam(req, res, schoolId) {
 }
 
 async function editClassByKam(req, res, schoolId, classId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -271,7 +272,7 @@ async function editClassByKam(req, res, schoolId, classId) {
 // 4. SECTION MANAGEMENT (Inside a Class)
 // ============================================================================
 async function listSectionsByKam(req, res, schoolId, classId) {
-  const session = authenticateRequest(req, res, false);
+  const session = await authenticateRequest(req, res, false);
   if (!session || !requireRoles(session, res, ['kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -292,7 +293,7 @@ async function listSectionsByKam(req, res, schoolId, classId) {
 
   const sections = await db.query(
     `SELECT sec.id, sec.section_name,
-            (SELECT COUNT(*) FROM students st WHERE st.section_id = sec.id) AS student_count,
+            (SELECT COUNT(*) FROM students st LEFT JOIN student_withdrawals sw ON sw.student_id = st.id WHERE st.section_id = sec.id AND sw.student_id IS NULL) AS student_count,
             (SELECT COUNT(*) FROM order_items oi
              INNER JOIN school_orders so ON so.id = oi.order_id
              INNER JOIN students st ON st.id = so.student_id
@@ -307,7 +308,7 @@ async function listSectionsByKam(req, res, schoolId, classId) {
 }
 
 async function createSectionByKam(req, res, schoolId, classId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -344,7 +345,7 @@ async function createSectionByKam(req, res, schoolId, classId) {
 }
 
 async function editSectionByKam(req, res, schoolId, classId, sectionId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -393,7 +394,7 @@ async function getSectionContext(schoolId, classId, sectionId) {
 }
 
 async function listSectionStudentsByKam(req, res, schoolId, classId, sectionId, urlObj) {
-  const session = authenticateRequest(req, res, false);
+  const session = await authenticateRequest(req, res, false);
   if (!session || !requireRoles(session, res, ['kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -414,7 +415,7 @@ async function listSectionStudentsByKam(req, res, schoolId, classId, sectionId, 
   }
 
   const students = await db.query(
-    `SELECT st.id, st.admission_no, st.student_name, st.gender, st.date_of_birth, st.parent_name, st.parent_phone,
+    `SELECT st.id, st.admission_no, st.student_name, st.gender, st.date_of_birth, st.parent_name, st.parent_phone, sw.exit_date, sw.reason AS exit_reason, sw.tc_number,
             (SELECT COUNT(*) FROM order_items oi
              INNER JOIN school_orders so ON so.id = oi.order_id
              WHERE so.student_id = st.id AND so.is_archived = 0 AND oi.is_cancelled = 0) AS product_count,
@@ -427,6 +428,7 @@ async function listSectionStudentsByKam(req, res, schoolId, classId, sectionId, 
              INNER JOIN school_orders so ON so.id = oi.order_id
              WHERE so.student_id = st.id AND so.is_archived = 0 AND d.status = 'Delivered') AS deliv_done
      FROM students st
+     LEFT JOIN student_withdrawals sw ON sw.student_id = st.id
      WHERE ${where.join(' AND ')}
      ORDER BY st.student_name ASC`,
     params
@@ -436,7 +438,7 @@ async function listSectionStudentsByKam(req, res, schoolId, classId, sectionId, 
 }
 
 async function addStudentManuallyByKam(req, res, schoolId, classId, sectionId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -449,6 +451,7 @@ async function addStudentManuallyByKam(req, res, schoolId, classId, sectionId) {
   if (!ctx) return sendError(res, 404, 'Section not found.');
 
   const b = await readJsonBody(req);
+  const admittedOn = admissionDate(b.admission_date);
   const admissionNo = String(b.admission_no || '').trim();
   const studentName = String(b.student_name || '').trim();
   const gender = normalizeGender(b.gender);
@@ -466,11 +469,15 @@ async function addStudentManuallyByKam(req, res, schoolId, classId, sectionId) {
       : await db.queryOne('SELECT id FROM academic_years ORDER BY is_current DESC, id DESC LIMIT 1');
 
   try {
-    const result = await db.query(
+    const result = await db.withTransaction(async (conn) => {
+      const [created] = await conn.execute(
       `INSERT INTO students (school_id, academic_year_id, class_id, section_id, admission_no, student_name, gender, date_of_birth, parent_name, parent_phone)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [schoolId, ayRow.id, classId, sectionId, admissionNo, studentName, gender, dob, parentName, parentPhone]
-    );
+      );
+      await saveAdmission(conn, created.insertId, classId, admittedOn, session.user.id);
+      return created;
+    });
     await logActivity(
       req,
       session.user,
@@ -490,7 +497,7 @@ async function addStudentManuallyByKam(req, res, schoolId, classId, sectionId) {
 }
 
 async function downloadSectionStudentTemplate(req, res, schoolId, classId, sectionId) {
-  const session = authenticateRequest(req, res, false);
+  const session = await authenticateRequest(req, res, false);
   if (!session || !requireRoles(session, res, ['kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -508,8 +515,8 @@ async function downloadSectionStudentTemplate(req, res, schoolId, classId, secti
   ];
 
   const lines = [
-    STUDENT_TEMPLATE_HEADERS.map(csvCell).join(','),
-    ...sampleRows.map((r) => r.map(csvCell).join(',')),
+    [...STUDENT_TEMPLATE_HEADERS, 'Admission Date (YYYY-MM-DD)'].map(csvCell).join(','),
+    ...sampleRows.map((r) => [...r, ''].map(csvCell).join(',')),
   ];
   const csvBody = '\uFEFF' + lines.join('\r\n');
   const filename = `soco_students_${ctx.school_code}_${ctx.class_name.replace(/\s+/g, '')}_${ctx.section_name}.csv`;
@@ -523,7 +530,7 @@ async function downloadSectionStudentTemplate(req, res, schoolId, classId, secti
 }
 
 async function previewSectionStudentExcel(req, res, schoolId, classId, sectionId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -559,7 +566,8 @@ async function previewSectionStudentExcel(req, res, schoolId, classId, sectionId
   const headerRow = parsedRows[0].map(normalizeHeader);
   const findCol = (matchers) => headerRow.findIndex((h) => matchers.some((m) => h.includes(m)));
 
-  const idxAdm = findCol(['admission', 'student id']);
+  const idxAdm = headerRow.findIndex((header) => !header.includes('date') && (header.includes('admission') || header.includes('student id')));
+  const idxAdmissionDate = findCol(['admission date']);
   const idxName = findCol(['student name', 'name']);
   const idxGender = findCol(['gender']);
   const idxDob = findCol(['date of birth', 'dob']);
@@ -595,6 +603,9 @@ async function previewSectionStudentExcel(req, res, schoolId, classId, sectionId
     const parentPhone = idxParentContact !== -1 ? (cells[idxParentContact] || '').trim() : '';
 
     const rowErrors = [];
+    const rawAdmissionDate = idxAdmissionDate >= 0 ? (cells[idxAdmissionDate] || '').trim() : '';
+    let admittedOn = null;
+    try { admittedOn = admissionDate(rawAdmissionDate); } catch (err) { rowErrors.push(err.message); }
     if (!admissionNo) rowErrors.push('Missing Admission Number / Student ID');
     if (!studentName) rowErrors.push('Missing Student Name');
     const dob = dobRaw ? cleanDate(dobRaw) : null;
@@ -658,6 +669,7 @@ async function previewSectionStudentExcel(req, res, schoolId, classId, sectionId
       date_of_birth: dob || '',
       parent_name: parentName,
       parent_phone: parentPhone,
+      admission_date: admittedOn,
       valid: true,
       is_overwrite: isOverwrite,
       action,
@@ -680,7 +692,7 @@ async function previewSectionStudentExcel(req, res, schoolId, classId, sectionId
 }
 
 async function commitSectionStudentExcel(req, res, schoolId, classId, sectionId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -716,6 +728,7 @@ async function commitSectionStudentExcel(req, res, schoolId, classId, sectionId)
       const name = String(r.student_name).trim();
       const gender = normalizeGender(r.gender);
       const dob = cleanDate(r.date_of_birth);
+      const admittedOn = admissionDate(r.admission_date);
       const parentName = String(r.parent_name || '').trim() || null;
       const parentPhone = String(r.parent_phone || '').trim() || null;
 
@@ -736,13 +749,21 @@ async function commitSectionStudentExcel(req, res, schoolId, classId, sectionId)
            WHERE id = ?`,
           [name, gender, dob, parentName, parentPhone, classId, sectionId, existing.id]
         );
+        if (admittedOn) {
+          const [[withdrawal]] = await conn.execute('SELECT exit_date FROM student_withdrawals WHERE student_id = ?', [existing.id]);
+          if (withdrawal && admittedOn > withdrawal.exit_date) {
+            throw Object.assign(new Error('Admission cannot be dated after the student left.'), { statusCode: 400 });
+          }
+          await saveAdmission(conn, existing.id, classId, admittedOn, session.user.id);
+        }
         updated++;
       } else {
-        await conn.execute(
+        const [created] = await conn.execute(
           `INSERT INTO students (school_id, academic_year_id, class_id, section_id, admission_no, student_name, gender, date_of_birth, parent_name, parent_phone)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [schoolId, ayRow.id, classId, sectionId, admNo, name, gender, dob, parentName, parentPhone]
         );
+        await saveAdmission(conn, created.insertId, classId, admittedOn, session.user.id);
         imported++;
       }
     }
@@ -765,7 +786,7 @@ async function commitSectionStudentExcel(req, res, schoolId, classId, sectionId)
 // 6, 7, 8, 9. INDIVIDUAL STUDENT PROFILE & INDEPENDENT PRODUCTS
 // ============================================================================
 async function getStudentProfileByKam(req, res, schoolId, studentId) {
-  const session = authenticateRequest(req, res, false);
+  const session = await authenticateRequest(req, res, false);
   if (!session || !requireRoles(session, res, ['kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -775,8 +796,9 @@ async function getStudentProfileByKam(req, res, schoolId, studentId) {
   }
 
   const student = await db.queryOne(
-    `SELECT st.*, s.school_name, s.school_code, c.class_name, sec.section_name, ay.year_label
+    `SELECT st.*, sw.exit_date, sw.reason AS exit_reason, sw.tc_number, s.school_name, s.school_code, c.class_name, sec.section_name, ay.year_label
      FROM students st
+     LEFT JOIN student_withdrawals sw ON sw.student_id = st.id
      INNER JOIN schools s ON s.id = st.school_id
      INNER JOIN classes c ON c.id = st.class_id
      INNER JOIN sections sec ON sec.id = st.section_id
@@ -793,6 +815,7 @@ async function getStudentProfileByKam(req, res, schoolId, studentId) {
               p.id AS product_id, p.product_name,
               m.status AS measurement_status, m.measurement_date,
               d.status AS delivery_status, d.expected_delivery_date, d.actual_delivery_date,
+              d.status = 'Delivered' AND DATEDIFF(UTC_DATE(), d.actual_delivery_date) BETWEEN 0 AND ${config.alterationWindowDays} AS alteration_eligible,
               (SELECT COUNT(*) FROM issues i WHERE i.order_item_id = oi.id) AS issue_count
        FROM order_items oi
        INNER JOIN school_orders so ON so.id = oi.order_id
@@ -827,7 +850,7 @@ async function getStudentProfileByKam(req, res, schoolId, studentId) {
 }
 
 async function addProductToStudentByKam(req, res, schoolId, studentId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -837,7 +860,7 @@ async function addProductToStudentByKam(req, res, schoolId, studentId) {
   }
 
   const student = await db.queryOne(
-    'SELECT id, student_name, academic_year_id FROM students WHERE id = ? AND school_id = ? LIMIT 1',
+    'SELECT st.id, st.student_name, st.academic_year_id FROM students st LEFT JOIN student_withdrawals sw ON sw.student_id = st.id WHERE st.id = ? AND st.school_id = ? AND sw.student_id IS NULL LIMIT 1',
     [studentId, schoolId]
   );
   if (!student) return sendError(res, 404, 'Student not found in this school.');
@@ -873,7 +896,7 @@ async function addProductToStudentByKam(req, res, schoolId, studentId) {
     await conn.execute('INSERT IGNORE INTO school_products (school_id, product_id) VALUES (?, ?)', [schoolId, prod.id]);
 
     let [[order]] = await conn.execute(
-      'SELECT id FROM school_orders WHERE school_id = ? AND student_id = ? AND academic_year_id = ? AND is_archived = 0 LIMIT 1',
+      'SELECT so.id FROM school_orders so LEFT JOIN top_up_orders t ON t.order_id = so.id WHERE so.school_id = ? AND so.student_id = ? AND so.academic_year_id = ? AND so.is_archived = 0 AND t.order_id IS NULL LIMIT 1',
       [schoolId, student.id, student.academic_year_id]
     );
     if (!order) {
@@ -945,7 +968,7 @@ async function addProductToStudentByKam(req, res, schoolId, studentId) {
 }
 
 async function editProductItemByKam(req, res, schoolId, orderItemId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -964,7 +987,7 @@ async function editProductItemByKam(req, res, schoolId, orderItemId) {
      FROM order_items oi
      INNER JOIN school_orders so ON so.id = oi.order_id
      INNER JOIN products p ON p.id = oi.product_id
-     WHERE oi.id = ? AND so.school_id = ? AND oi.is_cancelled = 0 LIMIT 1`,
+     WHERE oi.id = ? AND so.school_id = ? AND oi.is_cancelled = 0 AND NOT EXISTS (SELECT 1 FROM top_up_orders t WHERE t.order_id = so.id) LIMIT 1`,
     [orderItemId, schoolId]
   );
   if (!existing) return sendError(res, 404, 'Product order item not found in this school.');
@@ -1011,7 +1034,7 @@ async function editProductItemByKam(req, res, schoolId, orderItemId) {
 }
 
 async function removeOrCancelProductItemByKam(req, res, schoolId, orderItemId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -1029,7 +1052,7 @@ async function removeOrCancelProductItemByKam(req, res, schoolId, orderItemId) {
      INNER JOIN students st ON st.id = so.student_id
      INNER JOIN products p ON p.id = oi.product_id
      INNER JOIN deliveries d ON d.order_item_id = oi.id
-     WHERE oi.id = ? AND so.school_id = ? AND oi.is_cancelled = 0 LIMIT 1`,
+     WHERE oi.id = ? AND so.school_id = ? AND oi.is_cancelled = 0 AND NOT EXISTS (SELECT 1 FROM top_up_orders t WHERE t.order_id = so.id) LIMIT 1`,
     [orderItemId, schoolId]
   );
   if (!row) return sendError(res, 404, 'Product order item not found in this school.');

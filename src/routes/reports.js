@@ -157,7 +157,7 @@ async function buildReport(user, type, qs) {
 
   const rows = await db.query(
     `SELECT s.school_code, s.school_name, s.contact_person,
-            (SELECT COUNT(*) FROM students st WHERE st.school_id = s.id) AS students_cnt,
+            (SELECT COUNT(*) FROM students st LEFT JOIN student_withdrawals sw ON sw.student_id = st.id WHERE st.school_id = s.id AND sw.student_id IS NULL) AS students_cnt,
             (SELECT COUNT(*) FROM school_orders so WHERE so.school_id = s.id AND so.is_archived = 0) AS orders_cnt,
             (SELECT COUNT(*) FROM measurements m INNER JOIN order_items oi ON oi.id = m.order_item_id INNER JOIN school_orders so ON so.id = oi.order_id WHERE so.school_id = s.id AND so.is_archived = 0 AND m.status = 'Completed') AS meas_done,
             (SELECT COUNT(*) FROM measurements m INNER JOIN order_items oi ON oi.id = m.order_item_id INNER JOIN school_orders so ON so.id = oi.order_id WHERE so.school_id = s.id AND so.is_archived = 0 AND m.status = 'Pending') AS meas_pending,
@@ -182,10 +182,10 @@ async function buildReport(user, type, qs) {
 }
 
 async function exportReport(req, res, urlObj) {
-  const session = authenticateRequest(req, res, false);
+  const session = await authenticateRequest(req, res, false);
   if (!session) return;
-  if (session.user.role === 'kam') {
-    return sendError(res, 403, 'Access denied. Reports Management is not available for KAM accounts.');
+  if (!['admin', 'principal'].includes(session.user.role)) {
+    return sendError(res, 403, 'Access denied. Reports Management is not available for your role.');
   }
 
   const allowedTypes = ['student', 'measurement', 'product', 'issue', 'overall'];
@@ -242,7 +242,7 @@ body { background:#fff; padding:24px; }
   </table>
 </body>
 </html>`;
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'private, no-store' });
     res.end(html);
     return;
   }

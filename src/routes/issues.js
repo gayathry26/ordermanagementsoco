@@ -1,6 +1,8 @@
 'use strict';
 
+const { pipeline } = require('node:stream/promises');
 const config = require('../config');
+const attachments = require('../attachments');
 const db = require('../db');
 const {
   authenticateRequest,
@@ -11,11 +13,11 @@ const {
   getKamPermittedSchoolIds,
   getKamSchoolPermissions,
 } = require('../rbac');
-const { generateCode, parseMultipartFormData, saveValidatedIssueImage } = require('../security');
-const { readJsonBody, sendJson, sendError, cleanDate, todayDate, logActivity } = require('../httpUtils');
+const { generateCode, parseMultipartFormData } = require('../security');
+const { readJsonBody, sendJson, sendError, todayDate, logActivity } = require('../httpUtils');
 
 async function listIssues(req, res, urlObj) {
-  const session = authenticateRequest(req, res, false);
+  const session = await authenticateRequest(req, res, false);
   if (!session) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -60,6 +62,10 @@ async function listIssues(req, res, urlObj) {
   const issues = await db.query(
     `SELECT i.*, s.school_name, st.student_name, st.admission_no, c.class_name, sec.section_name,
             p.product_name, d.actual_delivery_date,
+            DATEDIFF(i.reported_date, d.actual_delivery_date) BETWEEN 0 AND ${config.alterationGoodDays} AS reported_good,
+            DATE_ADD(i.reported_date, INTERVAL ${config.alterationResolutionDays} DAY) AS resolution_due_date,
+            DATEDIFF(DATE(i.resolved_at), i.reported_date) AS resolution_days,
+            i.resolved_at IS NULL AND UTC_DATE() > DATE_ADD(i.reported_date, INTERVAL ${config.alterationResolutionDays} DAY) AS resolution_overdue,
             rep.full_name AS reported_by_name, asg.full_name AS assigned_to_name
      FROM issues i
      INNER JOIN schools s ON s.id = i.school_id
@@ -116,17 +122,27 @@ async function listIssues(req, res, urlObj) {
 }
 
 /**
- * Returns ONLY order_items whose delivery status is strictly 'Delivered'
+ * Returns delivered order items within the alteration reporting window.
  */
 async function listEligibleDeliveredItems(req, res) {
-  const session = authenticateRequest(req, res, false);
+  const session = await authenticateRequest(req, res, false);
   if (!session) return;
 
-  const scope = await schoolScopeSql(session.user, 'so.school_id');
+  if (!(await ensureUserActive(session, res))) return;
+  let scope;
+  if (session.user.role === 'kam') {
+    const ids = await getKamPermittedSchoolIds(session.user.id, 'can_view_issues');
+    if (!ids.length) return sendJson(res, 200, { ok: true, items: [] });
+    scope = { clause: `so.school_id IN (${ids.map(() => '?').join(',')})`, params: ids };
+  } else {
+    scope = await schoolScopeSql(session.user, 'so.school_id');
+  }
+  const today = todayDate();
   const items = await db.query(
     `SELECT oi.id AS order_item_id, so.school_id, s.school_name,
             st.student_name, st.admission_no, c.class_name, sec.section_name,
-            p.product_name, d.actual_delivery_date
+            p.product_name, d.actual_delivery_date,
+            DATE_ADD(d.actual_delivery_date, INTERVAL ${config.alterationWindowDays} DAY) AS alteration_deadline
      FROM order_items oi
      INNER JOIN school_orders so ON so.id = oi.order_id
      INNER JOIN schools s ON s.id = so.school_id
@@ -135,9 +151,10 @@ async function listEligibleDeliveredItems(req, res) {
      INNER JOIN sections sec ON sec.id = st.section_id
      INNER JOIN products p ON p.id = oi.product_id
      INNER JOIN deliveries d ON d.order_item_id = oi.id
-     WHERE ${scope.clause} AND d.status = 'Delivered' AND so.is_archived = 0
+     WHERE ${scope.clause} AND d.status = 'Delivered' AND so.is_archived = 0 AND oi.is_cancelled = 0
+       AND d.actual_delivery_date BETWEEN DATE_SUB(?, INTERVAL ${config.alterationWindowDays} DAY) AND ?
      ORDER BY d.actual_delivery_date DESC, st.student_name ASC`,
-    scope.params
+    [...scope.params, today, today]
   );
 
   sendJson(res, 200, { ok: true, items });
@@ -145,11 +162,13 @@ async function listEligibleDeliveredItems(req, res) {
 
 /**
  * Raise a Post-Delivery Issue (supports multipart/form-data with optional image OR JSON).
- * STRICT RULE: Only allowed when deliveries.status === 'Delivered' for that exact order_item_id.
+ * Requests must be filed within the alteration window for that delivery.
  */
 async function createIssue(req, res) {
-  const session = authenticateRequest(req, res, true);
-  if (!session || !requireRoles(session, res, ['principal', 'kam', 'admin'])) return;
+  const session = await authenticateRequest(req, res, true);
+  if (!session || !requireRoles(session, res, ['principal', 'kam', 'admin', 'coordinator'])) return;
+
+  if (!(await ensureUserActive(session, res))) return;
 
   const contentType = req.headers['content-type'] || '';
   let fields = {};
@@ -166,7 +185,7 @@ async function createIssue(req, res) {
   const orderItemId = Number(fields.order_item_id || 0);
   const category = String(fields.category || '').trim();
   const description = String(fields.description || '').trim();
-  const reportedDate = cleanDate(fields.reported_date) || todayDate();
+  const reportedDate = todayDate();
 
   if (orderItemId <= 0 || !config.enums.issueCategories.includes(category) || !description) {
     return sendError(res, 400, 'Delivered product, valid issue category, and description are required.');
@@ -175,19 +194,23 @@ async function createIssue(req, res) {
   const item = await db.queryOne(
     `SELECT oi.id AS order_item_id, oi.product_id, so.school_id, so.student_id,
             d.id AS delivery_id, d.status AS delivery_status,
+            DATEDIFF(?, d.actual_delivery_date) AS days_since_delivery,
             st.student_name, p.product_name
      FROM order_items oi
      INNER JOIN school_orders so ON so.id = oi.order_id
      INNER JOIN deliveries d ON d.order_item_id = oi.id
      INNER JOIN students st ON st.id = so.student_id
      INNER JOIN products p ON p.id = oi.product_id
-     WHERE oi.id = ? LIMIT 1`,
-    [orderItemId]
+     WHERE oi.id = ? AND oi.is_cancelled = 0 AND so.is_archived = 0 LIMIT 1`,
+    [reportedDate, orderItemId]
   );
 
   if (!item) return sendError(res, 404, 'Order product not found.');
   if (!(await canAccessSchool(session.user, item.school_id))) {
     return sendError(res, 403, 'Access denied for this school.');
+  }
+  if (session.user.role === 'kam' && !(await getKamSchoolPermissions(session.user.id, item.school_id))?.can_view_issues) {
+    return sendError(res, 403, 'Issue access is not granted for this school.');
   }
 
   // Enforce Post-Delivery Lock on Backend
@@ -199,30 +222,31 @@ async function createIssue(req, res) {
     );
   }
 
-  // Prevent accidental duplicate active issues
-  const dup = await db.queryOne(
-    `SELECT issue_code FROM issues
-     WHERE order_item_id = ? AND category = ? AND status IN ('Open','Under Review','In Progress')
-     LIMIT 1`,
-    [orderItemId, category]
-  );
-  if (dup) {
-    return sendError(
-      res,
-      409,
-      `An active '${category}' issue (${dup.issue_code}) already exists for this delivered product.`
-    );
+  let daysSinceDelivery = item.days_since_delivery;
+  if (!Number.isInteger(daysSinceDelivery) || daysSinceDelivery < 0) {
+    return sendError(res, 400, 'A valid actual delivery date is required to report an alteration.');
+  }
+  if (daysSinceDelivery > config.alterationWindowDays) {
+    return sendError(res, 409, 'The ' + config.alterationWindowDays + '-day alteration window has ended.');
   }
 
-  // Validate and save optional image attachment
-  const upload = saveValidatedIssueImage(attachmentFile);
-  if (upload.error) {
-    return sendError(res, 400, upload.error);
-  }
-
+  const attachmentPath = await attachments.save(attachmentFile);
   const issueCode = generateCode('ISS');
-
-  const issueId = await db.withTransaction(async (conn) => {
+  let issueId;
+  try {
+    issueId = await db.withTransaction(async (conn) => {
+      const [[currentDelivery]] = await conn.execute(`SELECT d.status, DATEDIFF(?, d.actual_delivery_date) AS days
+        FROM deliveries d JOIN order_items oi ON oi.id = d.order_item_id
+        JOIN school_orders so ON so.id = oi.order_id
+        WHERE d.id = ? AND oi.is_cancelled = 0 AND so.is_archived = 0 FOR UPDATE`, [reportedDate, item.delivery_id]);
+      if (!currentDelivery || currentDelivery.status !== 'Delivered' || currentDelivery.days == null ||
+          currentDelivery.days < 0 || currentDelivery.days > config.alterationWindowDays) {
+        throw Object.assign(new Error('The delivery is no longer eligible for an alteration.'), { statusCode: 409 });
+      }
+      daysSinceDelivery = Number(currentDelivery.days);
+      const [[active]] = await conn.execute(`SELECT issue_code FROM issues WHERE order_item_id = ? AND category = ?
+        AND status IN ('Open','Under Review','In Progress') LIMIT 1 FOR UPDATE`, [orderItemId, category]);
+      if (active) throw Object.assign(new Error('An active issue already exists: ' + active.issue_code), { statusCode: 409 });
     const [insRes] = await conn.execute(
       `INSERT INTO issues
        (issue_code, order_item_id, delivery_id, school_id, student_id, product_id, category, description, attachment_path, status, reported_by, reported_date)
@@ -236,7 +260,7 @@ async function createIssue(req, res) {
         item.product_id,
         category,
         description,
-        upload.path,
+        attachmentPath,
         session.user.id,
         reportedDate,
       ]
@@ -249,8 +273,18 @@ async function createIssue(req, res) {
       [newIssueId, session.user.id, `Issue reported: ${category}`]
     );
 
-    return newIssueId;
-  });
+      return newIssueId;
+    });
+  } catch (err) {
+    // A lost commit acknowledgment can leave the issue committed. Check before deleting its photo.
+    if (attachmentPath) {
+      try {
+        const saved = await db.queryOne('SELECT id FROM issues WHERE issue_code = ? AND attachment_path = ?', [issueCode, attachmentPath]);
+        if (!saved) await attachments.remove(attachmentPath);
+      } catch (cleanupError) { console.warn('Issue attachment cleanup deferred:', cleanupError.code || 'storage unavailable'); }
+    }
+    throw err;
+  }
 
   await logActivity(
     req,
@@ -262,11 +296,11 @@ async function createIssue(req, res) {
     item.school_id
   );
 
-  sendJson(res, 201, { ok: true, issue_id: issueId, issue_code: issueCode });
+  sendJson(res, 201, { ok: true, issue_id: issueId, issue_code: issueCode, reported_good: daysSinceDelivery <= config.alterationGoodDays });
 }
 
 async function updateIssue(req, res, issueId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['admin', 'kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 
@@ -296,7 +330,7 @@ async function updateIssue(req, res, issueId) {
     await conn.execute(
       `UPDATE issues
        SET status = ?, assigned_to = ?, resolution_remarks = COALESCE(?, resolution_remarks),
-           resolved_at = CASE WHEN ? = 1 THEN COALESCE(resolved_at, NOW()) ELSE resolved_at END
+           resolved_at = CASE WHEN ? = 1 THEN COALESCE(resolved_at, UTC_TIMESTAMP()) ELSE NULL END
        WHERE id = ?`,
       [newStatus, nextAssigned, remarks || null, isResolved ? 1 : 0, issueId]
     );
@@ -320,7 +354,34 @@ async function updateIssue(req, res, issueId) {
   sendJson(res, 200, { ok: true });
 }
 
+async function serveAttachment(req, res, pathname) {
+  const session = await authenticateRequest(req, res, false);
+  if (!session) return;
+  const name = attachments.getAttachmentName(pathname);
+  if (!name) return sendError(res, 404, 'Attachment not found.');
+  const issue = await db.queryOne('SELECT school_id FROM issues WHERE attachment_path = ? LIMIT 1', [pathname]);
+  if (!issue || !(await canAccessSchool(session.user, issue.school_id)) ||
+    (session.user.role === 'kam' && !(await getKamSchoolPermissions(session.user.id, issue.school_id))?.can_view_issues)) {
+    return sendError(res, 404, 'Attachment not found.');
+  }
+  let file;
+  try { file = await attachments.open(name); }
+  catch (err) {
+    if (err.code === 'ENOENT' || Number(err.code) === 404) return sendError(res, 404, 'Attachment not found.');
+    throw err;
+  }
+  res.writeHead(200, {
+    'Content-Type': file.contentType,
+    'Content-Length': file.size,
+    'Cache-Control': 'private, no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  if (req.method === 'HEAD') return res.end();
+  await pipeline(file.stream(), res);
+}
+
 module.exports = {
+  serveAttachment,
   listIssues,
   listEligibleDeliveredItems,
   createIssue,

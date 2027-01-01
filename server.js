@@ -3,6 +3,8 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { pipeline } = require('node:stream/promises');
+const { createGzip } = require('node:zlib');
 const config = require('./src/config');
 const db = require('./src/db');
 const { sendError } = require('./src/httpUtils');
@@ -10,6 +12,8 @@ const { sendError } = require('./src/httpUtils');
 const authRoutes = require('./src/routes/auth');
 const dashboardRoutes = require('./src/routes/dashboard');
 const schoolRoutes = require('./src/routes/schools');
+const rosterRoutes = require('./src/routes/roster');
+const topUpRoutes = require('./src/routes/topups');
 const kamRoutes = require('./src/routes/kams');
 const kamPortalRoutes = require('./src/routes/kam');
 const productRoutes = require('./src/routes/products');
@@ -31,29 +35,44 @@ const MIME_TYPES = {
   '.ico': 'image/x-icon',
 };
 
-function serveStaticFile(res, baseDir, relativePath) {
-  const safePath = path.normalize(relativePath).replace(/^(\.\.[/\\])+/, '');
-  const fullPath = path.join(baseDir, safePath);
-  if (!fullPath.startsWith(baseDir)) {
-    res.writeHead(403);
-    res.end('Forbidden');
-    return;
+async function serveStaticFile(req, res, baseDir, relativePath) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return sendError(res, 405, 'Method not allowed.');
+  const fullPath = path.resolve(baseDir, relativePath);
+  if (!fullPath.startsWith(baseDir + path.sep)) return sendError(res, 403, 'Forbidden.');
+  let stat;
+  try { stat = await fs.promises.stat(fullPath); }
+  catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return sendError(res, 404, 'Not found.');
+    throw err;
   }
+  if (!stat.isFile()) return sendError(res, 404, 'Not found.');
 
-  fs.stat(fullPath, (err, stat) => {
-    if (err || !stat.isFile()) {
-      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('Not Found');
-      return;
-    }
-    const ext = path.extname(fullPath).toLowerCase();
-    const mime = MIME_TYPES[ext] || 'application/octet-stream';
-    res.writeHead(200, {
-      'Content-Type': mime,
-      'X-Content-Type-Options': 'nosniff',
-    });
-    fs.createReadStream(fullPath).pipe(res);
+  const ext = path.extname(fullPath).toLowerCase();
+  const mime = MIME_TYPES[ext] || 'application/octet-stream';
+  const cacheable = ['.js', '.css', '.svg', '.png', '.jpg', '.jpeg', '.webp', '.ico'].includes(ext);
+  const headers = {
+    'Content-Type': mime,
+    'Cache-Control': cacheable ? 'public, max-age=0, must-revalidate' : 'no-cache',
+    'X-Content-Type-Options': 'nosniff',
+    ETag: 'W/"' + stat.size.toString(16) + '-' + Math.trunc(stat.mtimeMs).toString(16) + '"',
+  };
+  const compressible = stat.size > 1024 && ['.html', '.css', '.js', '.svg'].includes(ext);
+  if (compressible) headers.Vary = 'Accept-Encoding';
+  if ((req.headers['if-none-match'] || '').split(',').map(s => s.trim()).some(tag => tag === '*' || tag === headers.ETag)) {
+    res.writeHead(304, headers);
+    return res.end();
+  }
+  const gzip = compressible && (req.headers['accept-encoding'] || '').split(',').some(encoding => {
+    const [name, q] = encoding.trim().split(';').map(s => s.trim());
+    return name === 'gzip' && (!q || Number(q.replace(/^q=/i, '')) > 0);
   });
+  if (gzip) headers['Content-Encoding'] = 'gzip';
+  else headers['Content-Length'] = stat.size;
+  res.writeHead(200, headers);
+  if (req.method === 'HEAD') return res.end();
+  const stream = fs.createReadStream(fullPath);
+  if (gzip) await pipeline(stream, createGzip(), res);
+  else await pipeline(stream, res);
 }
 
 async function routeApi(req, res, urlObj) {
@@ -67,6 +86,23 @@ async function routeApi(req, res, urlObj) {
 
   // Dashboard
   if (method === 'GET' && pathname === '/api/dashboard') return dashboardRoutes.handleDashboard(req, res);
+
+  // Admissions, school coordinators, and top-ups
+  if (method === 'GET' && pathname === '/api/roster') return rosterRoutes.listRoster(req, res, urlObj);
+  if (pathname === '/api/top-ups') {
+    if (method === 'GET') return topUpRoutes.listTopUps(req, res, urlObj);
+    if (method === 'POST') return topUpRoutes.createTopUp(req, res);
+  }
+  const catalog = pathname.match(/^\/api\/schools\/(\d+)\/top-up-catalog$/);
+  if (catalog && method === 'GET') return topUpRoutes.getCatalog(req, res, Number(catalog[1]), urlObj);
+  const progress = pathname.match(/^\/api\/top-ups\/items\/(\d+)$/);
+  if (progress && method === 'PUT') return topUpRoutes.updateFulfillment(req, res, Number(progress[1]));
+  const admission = pathname.match(/^\/api\/schools\/(\d+)\/students\/(\d+)\/admission$/);
+  if (admission && method === 'PUT') return rosterRoutes.recordAdmission(req, res, Number(admission[1]), Number(admission[2]));
+  const coordinators = pathname.match(/^\/api\/schools\/(\d+)\/coordinators$/);
+  if (coordinators && ['GET', 'POST', 'PUT'].includes(method)) {
+    return rosterRoutes.manageCoordinator(req, res, Number(coordinators[1]));
+  }
 
   // Schools
   if (method === 'GET' && pathname === '/api/schools') return schoolRoutes.listSchools(req, res, urlObj);
@@ -86,6 +122,10 @@ async function routeApi(req, res, urlObj) {
   }
   if ((m = pathname.match(/^\/api\/schools\/(\d+)\/students$/)) && method === 'POST') {
     return schoolRoutes.addStudent(req, res, Number(m[1]));
+  }
+
+  if ((m = pathname.match(/^\/api\/schools\/(\d+)\/students\/(\d+)\/withdrawal$/)) && method === 'POST') {
+    return schoolRoutes.recordWithdrawal(req, res, Number(m[1]), Number(m[2]));
   }
 
   // KAMs (Admin Management)
@@ -183,48 +223,100 @@ async function routeApi(req, res, urlObj) {
   sendError(res, 404, 'API endpoint not found.');
 }
 
-const server = http.createServer(async (req, res) => {
+let stopping = false;
+const server = http.createServer({ headersTimeout: 10000, requestTimeout: 45000 }, async (req, res) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('Content-Security-Policy', "frame-ancestors 'none'; base-uri 'self'; object-src 'none'");
+  if (config.production) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
   try {
     const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const pathname = urlObj.pathname;
+
+    if (req.method === 'GET' && pathname === '/healthz') {
+      res.writeHead(stopping ? 503 : 200, { 'Cache-Control': 'no-store' });
+      return res.end(stopping ? 'Draining' : 'OK');
+    }
+    if (req.method === 'GET' && pathname === '/readyz') {
+      if (stopping) return sendError(res, 503, 'Service is draining.');
+      try {
+        await db.testConnection();
+        res.writeHead(200, { 'Cache-Control': 'no-store' });
+        return res.end('OK');
+      } catch {
+        return sendError(res, 503, 'Database is unavailable.');
+      }
+    }
 
     if (pathname.startsWith('/api/')) {
       await routeApi(req, res, urlObj);
       return;
     }
 
-    // Serve uploaded issue images safely
     if (pathname.startsWith('/uploads/issues/')) {
-      const filename = path.basename(pathname);
-      serveStaticFile(res, config.paths.issueUploadsDir, filename);
-      return;
+      if (req.method !== 'GET' && req.method !== 'HEAD') return sendError(res, 405, 'Method not allowed.');
+      return await issueRoutes.serveAttachment(req, res, pathname);
     }
 
     // Serve frontend HTML/CSS/JS/Images from public/
     if (pathname === '/' || pathname === '/login') {
-      serveStaticFile(res, config.paths.publicDir, 'index.html');
+      await serveStaticFile(req, res, config.paths.publicDir, 'index.html');
       return;
     }
     if (pathname === '/app' || pathname === '/dashboard') {
-      serveStaticFile(res, config.paths.publicDir, 'app.html');
+      await serveStaticFile(req, res, config.paths.publicDir, 'app.html');
       return;
     }
 
-    serveStaticFile(res, config.paths.publicDir, pathname.slice(1));
+    await serveStaticFile(req, res, config.paths.publicDir, pathname.slice(1));
   } catch (err) {
-    console.error('[SoCo Server Error]', err);
-    if (!res.headersSent) {
-      sendError(res, err.statusCode || 500, err.message || 'Internal server error.');
+    const status = err.statusCode || 500;
+    if (status >= 500) console.error('[SoCo Server Error]', err.code || err.name);
+    if (!res.headersSent && !res.destroyed) {
+      sendError(res, status, status >= 500 && config.production ? 'Internal server error.' : err.message || 'Internal server error.');
     }
   }
 });
 
-server.listen(config.port, config.host, async () => {
-  console.log(`SoCo Portal server running at http://${config.host}:${config.port}`);
-  try {
-    await db.testConnection();
-    console.log(`Connected to MySQL database "${config.db.database}" on ${config.db.host}:${config.db.port}`);
-  } catch (err) {
-    console.warn(`Warning: MySQL not reachable yet (${err.message}). Start XAMPP MySQL and run "npm run db:demo".`);
+async function start() {
+  if (config.production && (!process.env.SOCO_DB_USER || !process.env.SOCO_DB_PASSWORD ||
+      (!config.db.socketPath && !process.env.SOCO_DB_HOST) || !config.uploadsBucket)) {
+    throw new Error('Configure the Cloud SQL connection, database credentials and SOCO_UPLOADS_BUCKET.');
   }
+  await db.testConnection();
+  if (config.production) {
+    await db.requireProductionSchema();
+  } else {
+    await db.ensureSchoolWorkflows();
+    await db.ensureRuntimeTables();
+  }
+  if (stopping) return;
+  server.listen(config.port, config.host, () => {
+    console.log('SoCo Portal listening on port', server.address().port);
+  });
+}
+
+function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  const deadline = setTimeout(() => process.exit(1), 8500);
+  deadline.unref();
+  server.close(async () => {
+    await db.pool.end().catch(() => {});
+    clearTimeout(deadline);
+  });
+  server.closeIdleConnections();
+}
+
+process.once('SIGTERM', shutdown);
+process.once('SIGINT', shutdown);
+server.once('error', (err) => {
+  console.error('Could not listen:', err.code || err.message);
+  process.exitCode = 1;
+  shutdown();
+});
+start().catch(async (err) => {
+  console.error('Could not start SoCo Portal:', err.code || err.message);
+  process.exitCode = 1;
+  await db.pool.end();
 });

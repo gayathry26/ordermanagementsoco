@@ -72,7 +72,9 @@ async function fetchOrderItems(user, searchParams) {
             c.class_name, sec.section_name,
             p.id AS product_id, p.product_name,
             m.status AS measurement_status, m.measurement_date, m.size_details,
-            d.id AS delivery_id, d.status AS delivery_status, d.expected_delivery_date, d.actual_delivery_date
+            EXISTS (SELECT 1 FROM top_up_orders t WHERE t.order_id = so.id) AS is_top_up,
+            d.id AS delivery_id, d.status AS delivery_status, d.expected_delivery_date, d.actual_delivery_date,
+            d.status = 'Delivered' AND DATEDIFF(UTC_DATE(), d.actual_delivery_date) BETWEEN 0 AND ${config.alterationWindowDays} AS alteration_eligible
      FROM order_items oi
      INNER JOIN school_orders so ON so.id = oi.order_id
      INNER JOIN academic_years ay ON ay.id = so.academic_year_id
@@ -90,7 +92,7 @@ async function fetchOrderItems(user, searchParams) {
 }
 
 async function listOrders(req, res, urlObj) {
-  const session = authenticateRequest(req, res, false);
+  const session = await authenticateRequest(req, res, false);
   if (!session) return;
   const items = await fetchOrderItems(session.user, urlObj.searchParams);
   sendJson(res, 200, {
@@ -101,7 +103,7 @@ async function listOrders(req, res, urlObj) {
 }
 
 async function createOrder(req, res) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['admin'])) return;
 
   const b = await readJsonBody(req);
@@ -134,7 +136,7 @@ async function createOrder(req, res) {
     return sendError(res, 400, 'Select at least one product with quantity 1 or more.');
   }
 
-  const student = await db.queryOne('SELECT id, student_name FROM students WHERE id = ? AND school_id = ? LIMIT 1', [
+  const student = await db.queryOne('SELECT st.id, st.student_name FROM students st LEFT JOIN student_withdrawals sw ON sw.student_id = st.id WHERE st.id = ? AND st.school_id = ? AND sw.student_id IS NULL LIMIT 1', [
     studentId,
     schoolId,
   ]);
@@ -188,7 +190,7 @@ async function createOrder(req, res) {
 }
 
 async function archiveOrder(req, res, orderId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['admin'])) return;
 
   const ord = await db.queryOne('SELECT id, order_number, school_id FROM school_orders WHERE id = ? LIMIT 1', [orderId]);

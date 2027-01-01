@@ -6,9 +6,15 @@
   "scripts": {
     "start": "node server.js",
     "db:init": "node database/init.js",
-    "db:demo": "node database/init.js --demo"
+    "db:demo": "node database/init.js --demo",
+    "test": "node --test tests/portal.test.js",
+    "test:integration": "node --test tests/school-workflows.integration.js tests/cloud-runtime.integration.js",
+    "db:migrate": "node database/cloud.js migrate",
+    "db:bootstrap": "node database/cloud.js bootstrap",
+    "db:prune": "node database/cloud.js prune"
   },
   "dependencies": {
+    "@google-cloud/storage": "^9.1.0",
     "mysql2": "^3.11.0"
   }
 }

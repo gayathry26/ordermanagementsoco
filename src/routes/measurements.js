@@ -7,8 +7,8 @@ const { readJsonBody, sendJson, sendError, cleanDate, todayDate, logActivity } =
 const { fetchOrderItems } = require('./orders');
 
 async function listMeasurements(req, res, urlObj) {
-  const session = authenticateRequest(req, res, false);
-  if (!session || !requireRoles(session, res, ['admin', 'principal'])) return;
+  const session = await authenticateRequest(req, res, false);
+  if (!session || !requireRoles(session, res, ['admin', 'principal', 'coordinator'])) return;
 
   const items = await fetchOrderItems(session.user, urlObj.searchParams);
   const completed = items.filter((i) => i.measurement_status === 'Completed').length;
@@ -27,7 +27,7 @@ async function listMeasurements(req, res, urlObj) {
 }
 
 async function updateMeasurement(req, res, orderItemId) {
-  const session = authenticateRequest(req, res, true);
+  const session = await authenticateRequest(req, res, true);
   if (!session || !requireRoles(session, res, ['admin', 'kam'])) return;
   if (!(await ensureUserActive(session, res))) return;
 

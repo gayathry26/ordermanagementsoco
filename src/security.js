@@ -1,8 +1,8 @@
 'use strict';
 
 const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
+const { promisify } = require('node:util');
+const scrypt = promisify(crypto.scrypt);
 const config = require('./config');
 
 // ============================================================================
@@ -16,12 +16,12 @@ function hashPassword(plainPassword) {
   return `scrypt$${salt}$${derived}`;
 }
 
-function verifyPassword(plainPassword, storedHash) {
+async function verifyPassword(plainPassword, storedHash) {
   if (!storedHash || typeof storedHash !== 'string') return false;
   const parts = storedHash.split('$');
   if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
   const [, salt, originalHex] = parts;
-  const derived = crypto.scryptSync(String(plainPassword), salt, 64);
+  const derived = await scrypt(String(plainPassword), salt, 64);
   const original = Buffer.from(originalHex, 'hex');
   if (derived.length !== original.length) return false;
   return crypto.timingSafeEqual(derived, original);
@@ -42,50 +42,6 @@ function generateCode(prefix) {
   const rand = crypto.randomBytes(3).toString('hex').toUpperCase();
   return `${prefix}-${year}-${rand}`;
 }
-
-// ============================================================================
-// Secure Server-Side Session Store with Sliding Expiry + CSRF Token
-// ============================================================================
-
-const sessions = new Map();
-
-function createSession(user) {
-  const sid = crypto.randomBytes(32).toString('hex');
-  const csrfToken = crypto.randomBytes(32).toString('hex');
-  const record = {
-    sid,
-    csrfToken,
-    user,
-    lastActivity: Date.now(),
-  };
-  sessions.set(sid, record);
-  return record;
-}
-
-function getSession(sid) {
-  if (!sid || !sessions.has(sid)) return null;
-  const session = sessions.get(sid);
-  if (Date.now() - session.lastActivity > config.sessionTtlMs) {
-    sessions.delete(sid);
-    return null;
-  }
-  session.lastActivity = Date.now();
-  return session;
-}
-
-function destroySession(sid) {
-  if (sid) sessions.delete(sid);
-}
-
-// Periodic cleanup of expired sessions
-setInterval(() => {
-  const now = Date.now();
-  for (const [sid, sess] of sessions.entries()) {
-    if (now - sess.lastActivity > config.sessionTtlMs) {
-      sessions.delete(sid);
-    }
-  }
-}, 5 * 60 * 1000).unref();
 
 // ============================================================================
 // Native Multipart/Form-Data Parser & Magic-Byte Image Validator (No Libraries)
@@ -121,7 +77,7 @@ function parseMultipartFormData(req, maxTotalBytes = config.maxUploadBytes + 128
     const contentType = req.headers['content-type'] || '';
     const match = contentType.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
     if (!match) {
-      return reject(new Error('Missing multipart boundary.'));
+      return reject(Object.assign(new Error('Missing multipart boundary.'), { statusCode: 400 }));
     }
     const boundary = match[1] || match[2];
     const chunks = [];
@@ -130,8 +86,11 @@ function parseMultipartFormData(req, maxTotalBytes = config.maxUploadBytes + 128
     req.on('data', (chunk) => {
       totalBytes += chunk.length;
       if (totalBytes > maxTotalBytes) {
-        req.destroy();
-        return reject(new Error('Upload exceeds the 3 MB maximum size limit.'));
+        if (totalBytes - chunk.length <= maxTotalBytes) {
+          chunks.length = 0;
+          reject(Object.assign(new Error('Upload exceeds the maximum size limit.'), { statusCode: 413 }));
+        }
+        return;
       }
       chunks.push(chunk);
     });
@@ -139,10 +98,11 @@ function parseMultipartFormData(req, maxTotalBytes = config.maxUploadBytes + 128
     req.on('error', (err) => reject(err));
 
     req.on('end', () => {
+      if (totalBytes > maxTotalBytes) return;
       const body = Buffer.concat(chunks);
       const delimiter = Buffer.from(`--${boundary}`);
-      const fields = {};
-      const files = {};
+      const fields = Object.create(null);
+      const files = Object.create(null);
 
       let start = body.indexOf(delimiter);
       while (start !== -1) {
@@ -192,32 +152,11 @@ function parseMultipartFormData(req, maxTotalBytes = config.maxUploadBytes + 128
   });
 }
 
-function saveValidatedIssueImage(fileObj) {
-  if (!fileObj || !fileObj.buffer || fileObj.size === 0) {
-    return { path: null, error: null };
-  }
-  if (fileObj.size > config.maxUploadBytes) {
-    return { path: null, error: 'Image attachment must be smaller than 3 MB.' };
-  }
-  const ext = detectImageExtension(fileObj.buffer);
-  if (!ext) {
-    return { path: null, error: 'Only valid JPG, PNG, and WEBP images are allowed.' };
-  }
-  fs.mkdirSync(config.paths.issueUploadsDir, { recursive: true });
-  const filename = `issue_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${ext}`;
-  const fullPath = path.join(config.paths.issueUploadsDir, filename);
-  fs.writeFileSync(fullPath, fileObj.buffer);
-  return { path: `/uploads/issues/${filename}`, error: null };
-}
-
 module.exports = {
   hashPassword,
   verifyPassword,
   generateSecurePassword,
   generateCode,
-  createSession,
-  getSession,
-  destroySession,
   parseMultipartFormData,
-  saveValidatedIssueImage,
+  detectImageExtension,
 };
